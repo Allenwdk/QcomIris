@@ -183,6 +183,8 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
     case SetStage: {
         uint32_t mode = 2;
         if (!s->encoder && res_is_less_than(s->src_width, s->src_height, 1280, 720)) mode = 1;
+        else if (s->encoder && cap_value(s, QcomIrisCapBitrateMode) == QcomIrisBitrateModeCbr) mode = 1;
+        s->caps[id].value = mode;
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, mode);
     }
     case SetPipe: return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, cap_value(s, QcomIrisCapPipe));
@@ -202,7 +204,8 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32_ENUM, v);
     }
     case SetBitrateGen2: {
-        uint32_t max_bitrate = cap_value(s, QcomIrisCapEntropyMode) == QcomIrisEntropyCabac ? CABAC_MAX_BITRATE : CAVLC_MAX_BITRATE;
+        uint32_t max_bitrate = (!h264(s) || cap_value(s, QcomIrisCapEntropyMode) == QcomIrisEntropyCabac)
+                               ? CABAC_MAX_BITRATE : CAVLC_MAX_BITRATE;
         uint32_t bitrate = cap_value(s, id);
         if (bitrate > max_bitrate) bitrate = max_bitrate;
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, bitrate);
@@ -770,6 +773,7 @@ static void streamoff(struct qcom_iris_session *s, bool input)
 int qcom_iris_session_open(struct qcom_iris_session *s)
 {
     if (s->state != QcomIrisDeinit) return -EINVAL_;
+    if (s->encoder && s->codec != QcomIrisCodecH264 && s->codec != QcomIrisCodecHevc) return -EINVAL_;
     s->ipsc_properties_set = s->opsc_properties_set = false;
     int r = send_packet(s, 0, HFI_CMD_OPEN, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED, HFI_PORT_NONE, HFI_PAYLOAD_U32,
                         &s->session_id, 4);
@@ -917,6 +921,78 @@ int qcom_iris_encoder_set_format(struct qcom_iris_session *s, uint32_t w, uint32
     s->dst_width = ALIGN_UP(w, codec_align(s)); s->dst_height = ALIGN_UP(h, codec_align(s));
     if (frame_rate) s->frame_rate = frame_rate;
     return 0;
+}
+
+int qcom_iris_encoder_configure(struct qcom_iris_session *s, const struct qcom_iris_enc_config *cfg)
+{
+    if (!s || !s->encoder || !cfg) return -EINVAL_;
+    if (cfg->width < 64u || cfg->height < 64u || cfg->width > 4096u || cfg->height > 2304u ||
+        (cfg->width & 1u) || (cfg->height & 1u))
+        return -EINVAL_;
+    const uint32_t fps = cfg->frame_rate ? cfg->frame_rate : 30u;
+    if (fps > 120u) return -EINVAL_;
+    const uint32_t stride = cfg->stride ? cfg->stride : ALIGN_UP(cfg->width, 128u);
+    const uint32_t scanline = cfg->scanline ? cfg->scanline : ALIGN_UP(cfg->height, 32u);
+
+    int r = qcom_iris_encoder_set_format(s, cfg->width, cfg->height, stride, scanline, fps);
+    if (r) return r;
+
+    if (cfg->bitrate_mode > QcomIrisBitrateModeCbr) return -EINVAL_;
+    r = qcom_iris_session_set_cap(s, QcomIrisCapBitrateMode, (int64_t)cfg->bitrate_mode);
+    if (r) return r;
+
+    const uint32_t bitrate = cfg->bitrate_bps ? cfg->bitrate_bps : 20000000u;
+    r = qcom_iris_session_set_cap(s, QcomIrisCapBitrate, (int64_t)bitrate);
+    if (r) return r;
+
+    const uint32_t gop = cfg->gop_p_frames ? cfg->gop_p_frames : (2u * fps - 1u);
+    r = qcom_iris_session_set_cap(s, QcomIrisCapGopSize, (int64_t)gop);
+    if (r) return r;
+
+    if (cfg->profile != ~0u) {
+        const enum qcom_iris_cap pcap = h264(s) ? QcomIrisCapProfileH264 : QcomIrisCapProfileHevc;
+        if (h264(s)) {
+            if (cfg->profile != QcomIrisH264ProfileBaseline &&
+                cfg->profile != QcomIrisH264ProfileConstrainedBaseline &&
+                cfg->profile != QcomIrisH264ProfileMain &&
+                cfg->profile != QcomIrisH264ProfileHigh &&
+                cfg->profile != QcomIrisH264ProfileConstrainedHigh)
+                return -EINVAL_;
+        } else {
+            if (cfg->profile != QcomIrisHevcProfileMain && cfg->profile != QcomIrisHevcProfileMain10)
+                return -EINVAL_;
+        }
+        r = qcom_iris_session_set_cap(s, pcap, (int64_t)cfg->profile);
+        if (r) return r;
+    }
+    if (cfg->level != ~0u) {
+        const enum qcom_iris_cap lcap = h264(s) ? QcomIrisCapLevelH264 : QcomIrisCapLevelHevc;
+        r = qcom_iris_session_set_cap(s, lcap, (int64_t)cfg->level);
+        if (r) return r;
+    }
+
+    r = qcom_iris_session_set_cap(s, QcomIrisCapHeaderMode, 1); /* joined with 1st frame */
+    if (r) return r;
+    r = qcom_iris_session_set_cap(s, QcomIrisCapPrependSpsPpsToIdr, cfg->prepend_sps_pps_to_idr ? 1 : 0);
+    return r;
+}
+
+void qcom_iris_encoder_buffer_sizes(const struct qcom_iris_session *s, uint32_t *in_nv12_bytes, uint32_t *out_bitstream_bytes)
+{
+    if (!s || !s->encoder) {
+        if (in_nv12_bytes) *in_nv12_bytes = 0;
+        if (out_bitstream_bytes) *out_bitstream_bytes = 0;
+        return;
+    }
+    const struct qcom_iris_buffer_query q = query(s);
+    if (in_nv12_bytes) {
+        const uint32_t calc = qcom_iris_buffer_size(&q, QcomIrisBufInput);
+        const uint32_t surf = ALIGN_UP(s->enc_stride * s->enc_scanline + s->enc_stride * (s->enc_scanline / 2u), 4096u);
+        *in_nv12_bytes = surf > calc ? surf : calc;
+    }
+    if (out_bitstream_bytes) {
+        *out_bitstream_bytes = qcom_iris_buffer_size(&q, QcomIrisBufOutput);
+    }
 }
 
 /* iris_venc_streamon_input */

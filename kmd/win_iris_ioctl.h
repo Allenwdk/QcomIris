@@ -1,25 +1,55 @@
 #pragma once
 /*
- * win_iris_ioctl.h - Shared User/Kernel ABI for WinQcomIris (SM8550 Iris v3 VPU).
- * Device symbolic link: \\.\WinQcomIris
+ * win_iris_ioctl.h - Shared User/Kernel ABI for QcomIris (SM8550 Iris v3 VPU).
+ * Primary device symbolic link: \\.\QcomIris (legacy alias: \\.\WinQcomIris).
  */
 #include <stdint.h>
 
-#define WIN_IRIS_ABI_VERSION        0x00010000U
+#define QCOM_IRIS_DEVICE_PATH           L"\\\\.\\QcomIris"
+#define QCOM_IRIS_LEGACY_DEVICE_PATH    L"\\\\.\\WinQcomIris"
 
-#define IOCTL_IRIS_GET_INFO         0x00222000U
-#define IOCTL_IRIS_OPEN_SESSION     0x00222004U
-#define IOCTL_IRIS_DECODE_FRAME     0x00222008U
-#define IOCTL_IRIS_FLUSH_DRAIN      0x0022200CU
-#define IOCTL_IRIS_CLOSE_SESSION    0x00222010U
+#define WIN_IRIS_ABI_VERSION            0x00020000U
+#define IRIS_ABI_VERSION                WIN_IRIS_ABI_VERSION
+
+/* Decoder & Core IOCTLs (METHOD_BUFFERED) */
+#define IOCTL_IRIS_GET_INFO             0x00222000U
+#define IOCTL_IRIS_OPEN_SESSION         0x00222004U
+#define IOCTL_IRIS_DECODE_FRAME         0x00222008U
+#define IOCTL_IRIS_FLUSH_DRAIN          0x0022200CU
+#define IOCTL_IRIS_CLOSE_SESSION        0x00222010U
+
+/* Encoder IOCTLs (METHOD_BUFFERED, HFI Gen2 SM8550 Iris v3) */
+#define IOCTL_IRIS_CREATE_ENC_SESSION   0x00222014U
+#define IOCTL_IRIS_ENC_CONFIGURE        0x00222018U
+#define IOCTL_IRIS_ENC_SUBMIT_FRAME     0x0022201CU
 
 /* Codec enum matching enum qcom_iris_codec */
-#define WIN_IRIS_CODEC_H264         0U
-#define WIN_IRIS_CODEC_HEVC         1U
-#define WIN_IRIS_CODEC_VP9          2U
-#define WIN_IRIS_CODEC_AV1          3U
+#define IRIS_CODEC_H264                 0U
+#define IRIS_CODEC_HEVC                 1U
+#define IRIS_CODEC_VP9                  2U
+#define IRIS_CODEC_AV1                  3U
 
-#define WIN_IRIS_CODEC_MASK_ALL     ((1U << 0) | (1U << 1) | (1U << 2) | (1U << 3))
+#define WIN_IRIS_CODEC_H264             IRIS_CODEC_H264
+#define WIN_IRIS_CODEC_HEVC             IRIS_CODEC_HEVC
+#define WIN_IRIS_CODEC_VP9              IRIS_CODEC_VP9
+#define WIN_IRIS_CODEC_AV1              IRIS_CODEC_AV1
+
+#define WIN_IRIS_CODEC_MASK_ALL         ((1U << 0) | (1U << 1) | (1U << 2) | (1U << 3))
+#define IRIS_ENC_CODEC_MASK             ((1U << IRIS_CODEC_H264) | (1U << IRIS_CODEC_HEVC))
+
+/* Encoder rate control modes (matching V4L2/HFI Gen2 QcomIrisBitrateMode*) */
+#define IRIS_ENC_RC_VBR                 0U  /* HFI_RC_VBR_CFR */
+#define IRIS_ENC_RC_CBR                 1U  /* HFI_RC_CBR_CFR */
+
+/* Sentinel for "use codec default" on profile / level fields */
+#define IRIS_ENC_DEFAULT_PARAM          0xFFFFFFFFU
+
+/* Flags for IRIS_ENC_CONFIG_REQ */
+#define IRIS_ENC_CFG_PREPEND_SPSPPS     (1U << 0)
+
+/* Flags for IRIS_ENC_SUBMIT_REQ */
+#define IRIS_ENC_FLAG_FORCE_KEYFRAME    (1U << 0)
+#define IRIS_ENC_FLAG_DRAIN             (1U << 1)
 
 typedef struct _WIN_IRIS_INFO {
     uint32_t abi_version;
@@ -88,3 +118,71 @@ typedef struct _WIN_IRIS_DECODE_RESP {
     uint32_t frames_decoded;
     uint32_t irq_count;
 } WIN_IRIS_DECODE_RESP;
+
+/* ---- Hardware Video Encoder (H.264 / HEVC, NV12 -> Annex-B) IOCTL Payloads ---- */
+
+typedef struct _IRIS_ENC_CREATE_REQ {
+    uint32_t codec;             /* IRIS_CODEC_H264 or IRIS_CODEC_HEVC */
+    uint32_t width;             /* raw frame width (64..4096, even) */
+    uint32_t height;            /* raw frame height (64..2304, even) */
+    uint32_t fps;               /* target frame rate (1..120, 0 = default 30) */
+    uint32_t flags;
+} IRIS_ENC_CREATE_REQ;
+
+typedef struct _IRIS_ENC_CREATE_RESP {
+    int32_t  status;            /* 0 = OK, negative = -errno */
+    uint32_t session_handle;    /* 1..MAX_SESSIONS */
+    uint32_t aligned_stride;    /* NV12 luma/chroma row stride (128-byte aligned) */
+    uint32_t aligned_scanline;  /* NV12 luma scanlines (32-line aligned) */
+    uint32_t nv12_buf_size;     /* aligned NV12 input buffer size in bytes */
+    uint32_t bitstream_buf_size;/* Annex-B output buffer capacity in bytes */
+} IRIS_ENC_CREATE_RESP;
+
+typedef struct _IRIS_ENC_CONFIG_REQ {
+    uint32_t session_handle;
+    uint32_t width;             /* raw width (0 = keep current) */
+    uint32_t height;            /* raw height (0 = keep current) */
+    uint32_t stride;            /* 0 = auto 128-byte aligned */
+    uint32_t scanline;          /* 0 = auto 32-line aligned */
+    uint32_t fps;               /* 0 = keep current */
+    uint32_t bitrate_bps;       /* HFI_PROP_TOTAL_BITRATE (0 = default 20 Mbps) */
+    uint32_t bitrate_mode;      /* IRIS_ENC_RC_VBR (0) or IRIS_ENC_RC_CBR (1) */
+    uint32_t gop_p_frames;      /* HFI_PROP_MAX_GOP_FRAMES (0 = default 2*fps - 1) */
+    uint32_t profile;           /* V4L2 profile enum or IRIS_ENC_DEFAULT_PARAM */
+    uint32_t level;             /* V4L2 level enum or IRIS_ENC_DEFAULT_PARAM */
+    uint32_t flags;             /* IRIS_ENC_CFG_* */
+} IRIS_ENC_CONFIG_REQ;
+
+typedef struct _IRIS_ENC_CONFIG_RESP {
+    int32_t  status;            /* 0 = OK, negative = -errno */
+    uint32_t aligned_stride;
+    uint32_t aligned_scanline;
+    uint32_t nv12_buf_size;
+    uint32_t bitstream_buf_size;
+    uint32_t reserved;
+} IRIS_ENC_CONFIG_RESP;
+
+/*
+ * Variable-length METHOD_BUFFERED payload for IOCTL_IRIS_ENC_SUBMIT_FRAME:
+ *   Input buffer:  IRIS_ENC_SUBMIT_REQ followed by `in_bytes` of NV12 pixel data.
+ *   Output buffer: IRIS_ENC_SUBMIT_RESP followed by `out_bytes` of H.264/HEVC Annex-B bitstream.
+ */
+typedef struct _IRIS_ENC_SUBMIT_REQ {
+    uint32_t session_handle;
+    uint32_t flags;             /* IRIS_ENC_FLAG_FORCE_KEYFRAME | IRIS_ENC_FLAG_DRAIN */
+    uint64_t timestamp_us;
+    uint32_t in_stride;         /* caller NV12 stride in bytes (0 = width) */
+    uint32_t in_scanline;       /* caller NV12 luma rows (0 = height) */
+    uint32_t in_bytes;          /* NV12 payload bytes following this header */
+    uint32_t reserved;
+} IRIS_ENC_SUBMIT_REQ;
+
+typedef struct _IRIS_ENC_SUBMIT_RESP {
+    int32_t  status;            /* 0 = Annex-B frame ready, 1 = buffered, <0 = error */
+    uint32_t out_bytes;         /* Annex-B bytes written immediately after this header */
+    uint32_t picture_type;      /* HFI_GEN2_PICTURE_* */
+    uint32_t is_keyframe;       /* 1 if IDR/I sync frame */
+    uint64_t timestamp_us;
+    uint32_t frames_encoded;
+    uint32_t irq_count;
+} IRIS_ENC_SUBMIT_RESP;

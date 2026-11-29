@@ -160,9 +160,28 @@ int qcom_iris_decoder_start_output(struct qcom_iris_session *, uint32_t output_w
 int qcom_iris_decoder_drain(struct qcom_iris_session *);
 int qcom_iris_decoder_resume(struct qcom_iris_session *);
 
+/* Encoder configuration bundle matching SM8550 Iris v3 HFI Gen2 capabilities (iris_hfi_gen2.c / iris_ctrls.c). */
+struct qcom_iris_enc_config {
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;                 /* 0 = auto ALIGN_UP(width, 128); otherwise must be 128-byte aligned >= width */
+    uint32_t scanline;               /* 0 = auto ALIGN_UP(height, 32); otherwise must be 32-line aligned >= height */
+    uint32_t frame_rate;             /* fps (1..120, 0 = default 30) */
+    uint32_t bitrate_bps;            /* HFI_PROP_TOTAL_BITRATE (1..245000000, 0 = default 20000000) */
+    uint32_t bitrate_mode;           /* QcomIrisBitrateModeVbr (0) or QcomIrisBitrateModeCbr (1) */
+    uint32_t gop_p_frames;           /* HFI_PROP_MAX_GOP_FRAMES (0 = default 2*fps - 1) */
+    uint32_t profile;                /* V4L2 H.264/HEVC profile enum; ~0u = codec default */
+    uint32_t level;                  /* V4L2 H.264/HEVC level enum; ~0u = codec default */
+    bool     prepend_sps_pps_to_idr; /* HFI_SEQ_HEADER_PREFIX_WITH_SYNC_FRAME vs JOINED_WITH_1ST_FRAME */
+};
+
 /* Encoder: the raw input format (NV12, stride and scanlines of the surface), the coded size and frame rate. */
 int qcom_iris_encoder_set_format(struct qcom_iris_session *, uint32_t width, uint32_t height, uint32_t stride, uint32_t scanline,
                                  uint32_t frame_rate);
+/* Validate and apply full encoder configuration (format + bitrate/RC/GOP/profile/level/header mode). */
+int qcom_iris_encoder_configure(struct qcom_iris_session *, const struct qcom_iris_enc_config *);
+/* Compute mainline aligned NV12 input buffer size and Annex-B bitstream output buffer size for an encoder session. */
+void qcom_iris_encoder_buffer_sizes(const struct qcom_iris_session *, uint32_t *in_nv12_bytes, uint32_t *out_bitstream_bytes);
 int qcom_iris_encoder_start_input(struct qcom_iris_session *);
 int qcom_iris_encoder_start_output(struct qcom_iris_session *);
 int qcom_iris_encoder_drain(struct qcom_iris_session *);
