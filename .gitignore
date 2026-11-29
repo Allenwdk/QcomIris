@@ -1,0 +1,16 @@
+build_local/
+out/
+*.sys
+*.dll
+*.obj
+*.lib
+*.pdb
+*.exe
+*.cat
+*.mbn
+*.bin
+*.elf
+*.key
+*.pfx
+*.log
+__pycache__/

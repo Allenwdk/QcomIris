@@ -1,0 +1,209 @@
+/*
+ * iris_verify.c - Pure kernel32-only static import ARM64 Live Hardware Verification Tool
+ * for WinQcomIris.sys (\\.\WinQcomIris) + WinQcomIrisMft.dll.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include "win_iris_ioctl.h"
+#include "test_h264_128x128.h"
+
+typedef uint32_t DWORD, ULONG, UINT32;
+typedef uint16_t WCHAR;
+typedef int32_t  BOOL, HRESULT;
+typedef void    *HANDLE, *LPVOID;
+#define WINAPI
+#define DLLIMPORT __declspec(dllimport)
+#define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
+
+typedef struct _GUID { uint32_t Data1; uint16_t Data2; uint16_t Data3; uint8_t Data4[8]; } GUID;
+typedef struct _MFT_REGISTER_TYPE_INFO { GUID guidMajorType; GUID guidSubtype; } MFT_REGISTER_TYPE_INFO;
+
+DLLIMPORT HANDLE WINAPI CreateFileW(const WCHAR *, DWORD, DWORD, LPVOID, DWORD, DWORD, HANDLE);
+DLLIMPORT BOOL   WINAPI WriteFile(HANDLE, const void *, DWORD, DWORD *, LPVOID);
+DLLIMPORT BOOL   WINAPI CloseHandle(HANDLE);
+DLLIMPORT BOOL   WINAPI DeviceIoControl(HANDLE, DWORD, LPVOID, DWORD, LPVOID, DWORD, DWORD *, LPVOID);
+DLLIMPORT DWORD  WINAPI GetLastError(void);
+DLLIMPORT HANDLE WINAPI LoadLibraryW(const WCHAR *);
+DLLIMPORT void  *WINAPI GetProcAddress(HANDLE, const char *);
+DLLIMPORT void   WINAPI ExitProcess(UINT32);
+
+typedef HRESULT (*PFN_CoInit)(LPVOID, DWORD);
+typedef void    (*PFN_CoUninit)(void);
+typedef HRESULT (*PFN_MFStartup)(ULONG, DWORD);
+typedef HRESULT (*PFN_MFShutdown)(void);
+typedef HRESULT (*PFN_MFTEnumEx)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO *, const MFT_REGISTER_TYPE_INFO *, void ***, UINT32 *);
+typedef HRESULT (*PFN_DllReg)(void);
+
+void *memset(void *d, int v, size_t n) { uint8_t *p=(uint8_t*)d; for(size_t i=0;i<n;i++) p[i]=(uint8_t)v; return d; }
+void *memcpy(void *d, const void *s, size_t n) { uint8_t *a=(uint8_t*)d; const uint8_t *b=(const uint8_t*)s; for(size_t i=0;i<n;i++) a[i]=b[i]; return d; }
+
+static char g_log[8192];
+static size_t g_pos = 0;
+
+static void lg_str(const char *s) { while (s && *s && g_pos + 1 < sizeof(g_log)) g_log[g_pos++] = *s++; }
+static void lg_u32(uint32_t v) {
+    char tmp[16]; int n = 0;
+    if (v == 0) tmp[n++] = '0';
+    else while (v) { tmp[n++] = (char)('0' + (v % 10)); v /= 10; }
+    while (n > 0 && g_pos + 1 < sizeof(g_log)) g_log[g_pos++] = tmp[--n];
+}
+static void lg_i32(int32_t v) {
+    if (v < 0) { lg_str("-"); lg_u32((uint32_t)(-v)); }
+    else lg_u32((uint32_t)v);
+}
+static void lg_hex32(uint32_t v) {
+    static const char hx[] = "0123456789ABCDEF";
+    lg_str("0x");
+    for (int i = 7; i >= 0 && g_pos + 1 < sizeof(g_log); i--) g_log[g_pos++] = hx[(v >> (i * 4)) & 0xF];
+}
+static void flush_log(void) {
+    HANDLE lf = CreateFileW(L"D:\\WinShengDiag\\iris_verify.log", 0x40000000U, 3U, NULL, 2U, 0x80U, NULL);
+    if (lf != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        WriteFile(lf, g_log, (DWORD)g_pos, &wr, NULL);
+        CloseHandle(lf);
+    }
+}
+
+static uint8_t g_io[262144];
+
+void mainCRTStartup(void) {
+    lg_str("=== WinQcomIris Live Hardware Decode Verification ===\r\n");
+    flush_log();
+
+    HANDLE h = CreateFileW(L"\\\\.\\WinQcomIris", 0xC0000000U, 3U, NULL, 3U, 0x80U, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        lg_str("OPEN_DEV_FAIL err="); lg_u32(GetLastError()); lg_str("\r\n");
+    } else {
+        WIN_IRIS_INFO info;
+        memset(&info, 0, sizeof(info));
+        DWORD ret = 0;
+        BOOL ok = DeviceIoControl(h, IOCTL_IRIS_GET_INFO, NULL, 0, &info, sizeof(info), &ret, NULL);
+        lg_str("GET_INFO ok="); lg_u32(ok ? 1U : 0U);
+        lg_str(" state="); lg_u32(info.core_state);
+        lg_str(" init_rc="); lg_i32(info.init_rc);
+        lg_str(" fw_rc="); lg_i32(info.fw_load_rc);
+        lg_str(" vcc_fail="); lg_hex32(info.videocc_fail);
+        lg_str(" scm_x0="); lg_hex32((uint32_t)info.scm_x0);
+        lg_str(" scm_x1="); lg_hex32(info.scm_x1);
+        lg_str(" rpmh="); lg_u32(info.rpmh_mask);
+        lg_str(" bank="); lg_u32(info.smmu_bank);
+        lg_str(" asid="); lg_u32(info.smmu_asid);
+        lg_str(" bits="); lg_u32(info.output_bits);
+        lg_str(" irqs="); lg_u32(info.irq_count);
+        lg_str(" fw_ver="); lg_str(info.fw_version[0] ? info.fw_version : "(empty)");
+        lg_str("\r\n");
+        flush_log();
+
+        if (ok && info.core_state == 2U) {
+            WIN_IRIS_OPEN_REQ oreq = { WIN_IRIS_CODEC_H264, 128U, 128U, 0U };
+            WIN_IRIS_OPEN_RESP oresp;
+            memset(&oresp, 0, sizeof(oresp));
+            ok = DeviceIoControl(h, IOCTL_IRIS_OPEN_SESSION, &oreq, sizeof(oreq), &oresp, sizeof(oresp), &ret, NULL);
+            lg_str("OPEN_SESSION ok="); lg_u32(ok ? 1U : 0U);
+            lg_str(" rc="); lg_i32(oresp.status);
+            lg_str(" handle="); lg_u32(oresp.session_handle);
+            lg_str(" out="); lg_u32(oresp.output_width); lg_str("x"); lg_u32(oresp.output_height);
+            lg_str("\r\n");
+            flush_log();
+
+            if (ok && oresp.status == 0 && oresp.session_handle != 0U) {
+                WIN_IRIS_DECODE_REQ *dreq = (WIN_IRIS_DECODE_REQ *)g_io;
+                dreq->session_handle = oresp.session_handle;
+                dreq->flags          = 1U;
+                dreq->timestamp_us   = 33333ULL;
+                dreq->in_bytes       = (uint32_t)sizeof(g_TestH264_128x128);
+                dreq->reserved       = 0U;
+                memcpy(g_io + sizeof(WIN_IRIS_DECODE_REQ), g_TestH264_128x128, sizeof(g_TestH264_128x128));
+
+                ok = DeviceIoControl(h, IOCTL_IRIS_DECODE_FRAME,
+                                     g_io, (DWORD)(sizeof(WIN_IRIS_DECODE_REQ) + sizeof(g_TestH264_128x128)),
+                                     g_io, (DWORD)sizeof(g_io), &ret, NULL);
+                WIN_IRIS_DECODE_RESP *dresp = (WIN_IRIS_DECODE_RESP *)g_io;
+                lg_str("DECODE_H264 ok="); lg_u32(ok ? 1U : 0U);
+                lg_str(" status="); lg_i32(dresp->status);
+                lg_str(" out="); lg_u32(dresp->out_width); lg_str("x"); lg_u32(dresp->out_height);
+                lg_str(" crop="); lg_u32(dresp->crop_width); lg_str("x"); lg_u32(dresp->crop_height);
+                lg_str(" bytes="); lg_u32(dresp->out_bytes);
+                lg_str(" depth="); lg_u32(dresp->bit_depth);
+                lg_str(" pic="); lg_u32(dresp->picture_type);
+                lg_str(" frames="); lg_u32(dresp->frames_decoded);
+                lg_str(" irqs="); lg_u32(dresp->irq_count);
+                lg_str("\r\n");
+
+                if (ok && dresp->status == 0 && dresp->out_bytes > 0U) {
+                    const uint8_t *pix = g_io + sizeof(WIN_IRIS_DECODE_RESP);
+                    uint32_t fnv = 2166136261U, nonzero = 0U;
+                    uint64_t y_sum = 0ULL;
+                    uint32_t y_n = dresp->out_width * dresp->out_height;
+                    if (y_n > dresp->out_bytes) y_n = dresp->out_bytes;
+                    for (uint32_t i = 0; i < dresp->out_bytes; i++) {
+                        fnv = (fnv ^ pix[i]) * 16777619U;
+                        if (pix[i] != 0U) nonzero++;
+                        if (i < y_n) y_sum += pix[i];
+                    }
+                    uint32_t y_avg = y_n ? (uint32_t)(y_sum / y_n) : 0U;
+                    uint32_t u0 = (y_n + 1U < dresp->out_bytes) ? pix[y_n] : 0U;
+                    uint32_t v0 = (y_n + 1U < dresp->out_bytes) ? pix[y_n + 1U] : 0U;
+                    lg_str("NV12_VERIFY: nonzero="); lg_u32(nonzero);
+                    lg_str("/"); lg_u32(dresp->out_bytes);
+                    lg_str(" y_avg="); lg_u32(y_avg);
+                    lg_str(" u0="); lg_u32(u0);
+                    lg_str(" v0="); lg_u32(v0);
+                    lg_str(" fnv="); lg_hex32(fnv);
+                    lg_str("\r\n");
+                }
+                WIN_IRIS_CLOSE_REQ creq = { oresp.session_handle, 0U };
+                (void)DeviceIoControl(h, IOCTL_IRIS_CLOSE_SESSION, &creq, sizeof(creq), NULL, 0, &ret, NULL);
+            }
+        }
+        CloseHandle(h);
+    }
+    flush_log();
+
+    /* Dynamically load ole32 + mfplat + WinQcomIrisMft.dll so static loader NEVER fails! */
+    HANDLE hOle = LoadLibraryW(L"ole32.dll");
+    HANDLE hMf  = LoadLibraryW(L"mfplat.dll");
+    if (hOle) {
+        PFN_CoInit pInit = (PFN_CoInit)GetProcAddress(hOle, "CoInitializeEx");
+        if (pInit) (void)pInit(NULL, 0U);
+    }
+    HANDLE hMft = LoadLibraryW(L"C:\\Windows\\System32\\WinQcomIrisMft.dll");
+    if (hMft) {
+        PFN_DllReg pReg = (PFN_DllReg)GetProcAddress(hMft, "DllRegisterServer");
+        HRESULT rhr = pReg ? pReg() : (HRESULT)0x80004005L;
+        lg_str("MFT_REG hr="); lg_hex32((uint32_t)rhr); lg_str("\r\n");
+    } else {
+        lg_str("MFT_LOAD_FAIL err="); lg_u32(GetLastError()); lg_str("\r\n");
+    }
+    if (hMf) {
+        PFN_MFStartup  pStart = (PFN_MFStartup)GetProcAddress(hMf, "MFStartup");
+        PFN_MFShutdown pStop  = (PFN_MFShutdown)GetProcAddress(hMf, "MFShutdown");
+        PFN_MFTEnumEx  pEnum  = (PFN_MFTEnumEx)GetProcAddress(hMf, "MFTEnumEx");
+        if (pStart && pEnum && pStart(0x00020070U, 0U) >= 0) {
+            static const GUID kCat = { 0xD6C02D4BU, 0x6833U, 0x45B4U, {0x97,0x1A,0x05,0xA4,0xB0,0x4B,0xAB,0x91} };
+            static const GUID kVid = { 0x73646976U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
+            static const GUID kH264= { 0x34363248U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
+            static const GUID kHEVC= { 0x43564548U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
+            static const GUID kVP9 = { 0x30395056U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
+            static const GUID kAV1 = { 0x31305641U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
+            const GUID *codecs[4] = { &kH264, &kHEVC, &kVP9, &kAV1 };
+            const char *names[4]  = { "H264", "HEVC", "VP9", "AV1" };
+            lg_str("MFT_ENUM:");
+            for (int i = 0; i < 4; i++) {
+                MFT_REGISTER_TYPE_INFO ti = { kVid, *codecs[i] };
+                void **acts = NULL; UINT32 cnt = 0;
+                HRESULT ehr = pEnum(kCat, 0x00000001U | 0x00000040U, &ti, NULL, &acts, &cnt);
+                lg_str(" "); lg_str(names[i]); lg_str("="); lg_u32((ehr >= 0) ? cnt : 0U);
+            }
+            lg_str("\r\n");
+            if (pStop) pStop();
+        }
+    }
+    if (hOle) {
+        PFN_CoUninit pUn = (PFN_CoUninit)GetProcAddress(hOle, "CoUninitialize");
+        if (pUn) pUn();
+    }
+    flush_log();
+    ExitProcess(0);
+}
