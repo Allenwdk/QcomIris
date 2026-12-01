@@ -54,7 +54,7 @@
 #define IRIS_SCM_MP_VIDEO_VAR       0x08U
 
 #define MAX_TABLE_PAGES             512U
-#define MAX_OUTPUT_BUFS             8U
+#define MAX_OUTPUT_BUFS             24U
 #define MAX_SESSIONS                4U
 
 /* Freestanding libc shims required by clang + kits */

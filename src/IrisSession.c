@@ -302,7 +302,7 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, cap_value(s, id));
     }
     case SetLayerType: {
-        if (s->hfi_rc_type == HFI_RATE_CONTROL_CQ || s->hfi_rc_type == HFI_RATE_CONTROL_OFF) return -EINVAL_;
+        if (s->hfi_rc_type == HFI_RC_CQ || s->hfi_rc_type == HFI_RC_OFF) return -EINVAL_;
         uint32_t type;
         if (h264(s)) {
             if (!cap_value(s, QcomIrisCapLayerEnable) || !cap_value(s, QcomIrisCapLayerCountH264)) return -EINVAL_;
