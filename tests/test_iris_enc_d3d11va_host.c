@@ -295,6 +295,9 @@ static int g_m_open = 0, g_m_close = 0;
 static int g_m_dec_open = 0, g_m_dec_frames = 0;
 static int g_m_enc_create = 0, g_m_enc_cfg = 0, g_m_enc_submit = 0, g_m_sess_close = 0;
 static uint32_t g_m_last_enc_codec = 99U, g_m_last_enc_bitrate = 0U, g_m_last_enc_fps = 0U;
+static uint32_t g_m_last_enc_rc_mode = 99U, g_m_last_enc_gop = 99U, g_m_last_enc_flags = 0U;
+static uint8_t  g_m_last_enc_pix_head[8];
+static uint8_t  g_m_last_enc_uv_head[8];
 static uint32_t g_m_last_dec_codec = 99U;
 static uint8_t  g_m_last_dec_bs[128];
 static uint32_t g_m_last_dec_bs_len = 0;
@@ -329,6 +332,8 @@ BOOL mock_iris_ioctl(HANDLE h, DWORD code, void *inb, DWORD inl, void *outb, DWO
         g_m_enc_cfg++;
         g_m_last_enc_bitrate = req.bitrate_bps;
         g_m_last_enc_fps = req.fps;
+        g_m_last_enc_rc_mode = req.bitrate_mode;
+        g_m_last_enc_gop = req.gop_p_frames;
         IRIS_ENC_CONFIG_RESP *resp = (IRIS_ENC_CONFIG_RESP *)outb;
         memset(resp, 0, sizeof(*resp));
         resp->status = 0;
@@ -345,6 +350,13 @@ BOOL mock_iris_ioctl(HANDLE h, DWORD code, void *inb, DWORD inl, void *outb, DWO
         assert(req.session_handle == 2U && req.in_bytes > 0U);
         assert(inl >= sizeof(IRIS_ENC_SUBMIT_REQ) + req.in_bytes);
         g_m_enc_submit++;
+        g_m_last_enc_flags = req.flags;
+        const uint8_t *pix = (const uint8_t *)inb + sizeof(IRIS_ENC_SUBMIT_REQ);
+        if (req.in_bytes >= 8U) memcpy(g_m_last_enc_pix_head, pix, 8U);
+        if (req.in_stride && req.in_scanline &&
+            (size_t)req.in_stride * (size_t)req.in_scanline + 8U <= req.in_bytes) {
+            memcpy(g_m_last_enc_uv_head, pix + (size_t)req.in_stride * (size_t)req.in_scanline, 8U);
+        }
         static const uint8_t kAnnexB_H264[] = { 0,0,0,1, 0x67,0x64,0x00,0x1F, 0,0,0,1, 0x68,0xEE,0x3C, 0,0,0,1, 0x65,0x88,0x80 };
         static const uint8_t kAnnexB_HEVC[] = { 0,0,0,1, 0x40,0x01, 0,0,0,1, 0x42,0x01, 0,0,0,1, 0x26,0x01,0xAF };
         const uint8_t *bs = (g_m_last_enc_codec == IRIS_CODEC_HEVC) ? kAnnexB_HEVC : kAnnexB_H264;
@@ -608,9 +620,102 @@ static void test_d3d11va_bridge(void) {
     printf("d3d11va_bridge: 5 DXVA2/D3D11 profiles, NV12/P010 check, H.264/HEVC VLD slice decode: ok\n");
 }
 
+static void test_encoder_codecapi_and_iyuv(void) {
+    /* Verify ABI-exact VARIANT size (16B on 32-bit, 24B on 64-bit) */
+    assert(sizeof(IRIS_VARIANT) == (sizeof(void *) == 8U ? 24U : 16U));
+
+    IrisEncMft *enc = iris_enc_mft_create();
+    assert(enc != NULL);
+
+    /* QueryInterface for ICodecAPI & verify COM identity (QI(IUnknown) matches IMFTransform) */
+    struct { const ICodecAPIVtbl *lpVtbl; } *capi = NULL;
+    assert(enc->lpVtbl->QueryInterface((IrisMft *)enc, &IID_ICodecAPI_g, (void **)&capi) == S_OK && capi != NULL);
+    void *unk1 = NULL, *unk2 = NULL;
+    assert(enc->lpVtbl->QueryInterface((IrisMft *)enc, &IID_IUnknown_g, &unk1) == S_OK);
+    assert(capi->lpVtbl->QueryInterface(capi, &IID_IUnknown_g, &unk2) == S_OK);
+    assert(unk1 == unk2 && unk1 == (void *)enc);
+    assert(enc->lpVtbl->Release((IrisMft *)enc) == 3);
+    assert(capi->lpVtbl->Release(capi) == 2);
+
+    /* IsSupported / IsModifiable / GetParameterRange / GetDefaultValue */
+    assert(capi->lpVtbl->IsSupported(capi, &CODECAPI_AVEncCommonRateControlMode_g) == S_OK);
+    assert(capi->lpVtbl->IsSupported(capi, &CODECAPI_AVEncCommonMeanBitRate_g) == S_OK);
+    assert(capi->lpVtbl->IsSupported(capi, &CODECAPI_AVEncMPVGOPSize_g) == S_OK);
+    assert(capi->lpVtbl->IsSupported(capi, &CODECAPI_AVEncVideoForceKeyFrame_g) == S_OK);
+    assert(capi->lpVtbl->IsSupported(capi, &CODECAPI_AVLowLatencyMode_g) == S_OK);
+    assert(capi->lpVtbl->IsSupported(capi, &MFMediaType_Video_g) == E_NOTIMPL);
+    assert(capi->lpVtbl->IsModifiable(capi, &CODECAPI_AVEncCommonMeanBitRate_g) == S_OK);
+
+    IRIS_VARIANT vmin, vmax, vstep, vval;
+    assert(capi->lpVtbl->GetParameterRange(capi, &CODECAPI_AVEncCommonMeanBitRate_g, &vmin, &vmax, &vstep) == S_OK);
+    assert(vmin.vt == IRIS_VT_UI4 && vmin.u.ulVal == 100000U && vmax.u.ulVal == 100000000U);
+    assert(capi->lpVtbl->GetDefaultValue(capi, &CODECAPI_AVLowLatencyMode_g, &vval) == S_OK);
+    assert(vval.vt == IRIS_VT_BOOL && vval.u.boolVal == (int16_t)-1);
+
+    /* Configure CBR, 12 Mbps, GOP=30 (29 P-frames), Quality=85, ForceKeyFrame=1 via ICodecAPI */
+    var_set_ui4(&vval, 0U /* CBR */);
+    assert(capi->lpVtbl->SetValue(capi, &CODECAPI_AVEncCommonRateControlMode_g, &vval) == S_OK);
+    var_set_ui4(&vval, 12000000U);
+    assert(capi->lpVtbl->SetValue(capi, &CODECAPI_AVEncCommonMeanBitRate_g, &vval) == S_OK);
+    var_set_ui4(&vval, 30U);
+    assert(capi->lpVtbl->SetValue(capi, &CODECAPI_AVEncMPVGOPSize_g, &vval) == S_OK);
+    var_set_ui4(&vval, 85U);
+    assert(capi->lpVtbl->SetValue(capi, &CODECAPI_AVEncCommonQuality_g, &vval) == S_OK);
+    var_set_ui4(&vval, 1U);
+    assert(capi->lpVtbl->SetValueWithNotify(capi, &CODECAPI_AVEncVideoForceKeyFrame_g, &vval, NULL, NULL) == S_OK);
+
+    assert(capi->lpVtbl->GetValue(capi, &CODECAPI_AVEncCommonMeanBitRate_g, &vval) == S_OK && vval.u.ulVal == 12000000U);
+    assert(capi->lpVtbl->GetValue(capi, &CODECAPI_AVEncCommonQuality_g, &vval) == S_OK && vval.u.ulVal == 85U);
+    assert(capi->lpVtbl->GetValue(capi, &CODECAPI_AVEncMPVGOPSize_g, &vval) == S_OK && vval.u.ulVal == 30U);
+
+    /* Test IYUV planar -> NV12 interleaved UV auto-conversion + FORCE_KEYFRAME flag delivery */
+    MockEncMT mt_iyuv = { &g_EncMTVtbl, MFMediaType_Video_g, MFVideoFormat_IYUV_g, (128ULL << 32) | 128ULL, (30ULL << 32) | 1ULL, 0, 128, 0 };
+    MockEncMT mt_h264 = { &g_EncMTVtbl, MFMediaType_Video_g, MFVideoFormat_H264_g, (128ULL << 32) | 128ULL, (30ULL << 32) | 1ULL, 0, 0, 100 };
+    assert(enc->lpVtbl->SetOutputType((IrisMft *)enc, 0, (IMFMediaType *)&mt_h264, 0) == S_OK);
+    assert(enc->lpVtbl->SetInputType((IrisMft *)enc, 0, (IMFMediaType *)&mt_iyuv, 0) == S_OK);
+
+    /* Reject truncated planar buffer cleanly (OOB safety) */
+    uint8_t short_buf[64] = {0};
+    MockBuf bad_buf = { &g_MBVtbl, short_buf, sizeof(short_buf), sizeof(short_buf) };
+    MockSamp bad_s  = { &g_MSVtbl, &bad_buf, 0, 0 };
+    assert(enc->lpVtbl->ProcessInput((IrisMft *)enc, 0, (IMFSample *)&bad_s, 0) == E_INVALIDARG);
+
+    /* Valid 128x128 IYUV frame: Y=0x11, U=0x22, V=0x33 -> NV12 UV must interleave 22,33,22,33 */
+    uint8_t iyuv[128 * 128 + 64 * 64 + 64 * 64];
+    memset(iyuv, 0x11, 128 * 128);
+    memset(iyuv + 128 * 128, 0x22, 64 * 64);
+    memset(iyuv + 128 * 128 + 64 * 64, 0x33, 64 * 64);
+    MockBuf in_buf = { &g_MBVtbl, iyuv, sizeof(iyuv), sizeof(iyuv) };
+    MockSamp in_s  = { &g_MSVtbl, &in_buf, 333330, 0 };
+    assert(enc->lpVtbl->ProcessInput((IrisMft *)enc, 0, (IMFSample *)&in_s, 0) == S_OK);
+    assert(g_m_last_enc_rc_mode == IRIS_ENC_RC_CBR && g_m_last_enc_bitrate == 12000000U && g_m_last_enc_gop == 29U);
+    assert(g_m_last_enc_flags == IRIS_ENC_FLAG_FORCE_KEYFRAME);
+    assert(g_m_last_enc_pix_head[0] == 0x11 && g_m_last_enc_pix_head[7] == 0x11);
+    assert(g_m_last_enc_uv_head[0] == 0x22 && g_m_last_enc_uv_head[1] == 0x33 &&
+           g_m_last_enc_uv_head[2] == 0x22 && g_m_last_enc_uv_head[3] == 0x33);
+
+    /* Consume output & verify FORCE_KEYFRAME auto-clears on next frame */
+    uint8_t out_bs[256] = {0};
+    MockBuf out_buf = { &g_MBVtbl, out_bs, sizeof(out_bs), 0 };
+    MockSamp out_s  = { &g_MSVtbl, &out_buf, 0, 0 };
+    MFT_OUTPUT_DATA_BUFFER odb = { 0, (IMFSample *)&out_s, 0, NULL };
+    DWORD status = 0;
+    assert(enc->lpVtbl->ProcessOutput((IrisMft *)enc, 0, 1, &odb, &status) == S_OK);
+
+    assert(enc->lpVtbl->ProcessInput((IrisMft *)enc, 0, (IMFSample *)&in_s, 0) == S_OK);
+    assert(g_m_last_enc_flags == 0U);
+    assert(capi->lpVtbl->SetAllDefaults(capi) == S_OK);
+    assert(capi->lpVtbl->GetValue(capi, &CODECAPI_AVEncCommonMeanBitRate_g, &vval) == S_OK && vval.u.ulVal == 8000000U);
+
+    assert(capi->lpVtbl->Release(capi) == 1);
+    assert(enc->lpVtbl->Release((IrisMft *)enc) == 0);
+    printf("encoder_codecapi_iyuv: ICodecAPI (CBR/bitrate/GOP/quality/ForceKeyFrame), IYUV->NV12 & OOB guard: ok\n");
+}
+
 int main(void) {
     test_hfi_gen2_encoder_h264_and_hevc();
     test_encoder_mft_h264_and_hevc();
+    test_encoder_codecapi_and_iyuv();
     test_d3d11va_bridge();
     assert(g_m_open == g_m_close);
     printf("ALL P3 IRIS ENCODER + D3D11VA ASAN+UBSAN HOST TESTS PASSED!\n");

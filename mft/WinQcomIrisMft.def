@@ -1,0 +1,11 @@
+LIBRARY WinQcomIrisMft
+EXPORTS
+    DllCanUnloadNow PRIVATE
+    DllGetClassObject PRIVATE
+    DllRegisterServer PRIVATE
+    DllUnregisterServer PRIVATE
+    QcomIrisD3d11VaCreateVideoDevice
+    QcomIrisD3d11VaCreateDecoder
+    QcomIrisD3d11VaCreateVideoContext
+    QcomIrisD3d11VaCreateOutputView
+    QcomIrisD3d11VaReleaseOutputView

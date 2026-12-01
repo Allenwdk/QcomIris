@@ -4,17 +4,21 @@ Class       = MEDIA
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %Mfg%
 CatalogFile = QcomIris.cat
-DriverVer   = 11/29/2026,2.1.1.0
+DriverVer   = 12/02/2026,2.2.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
-DefaultDestDir = 13
+DefaultDestDir     = 13
+QcomIris_Mft64     = 11
+QcomIris_Mft32     = 16425
 
 [SourceDisksNames]
 1 = %DiskName%,,,""
 
 [SourceDisksFiles]
-QcomIris.sys = 1
+QcomIris.sys           = 1
+WinQcomIrisMft.dll     = 1
+WinQcomIrisMft_x86.dll = 1
 
 [Manufacturer]
 %Mfg% = Standard,NTARM64
@@ -23,10 +27,16 @@ QcomIris.sys = 1
 %DevDesc% = QcomIris_Inst, ACPI\SHNG0008
 
 [QcomIris_Inst.NTARM64]
-CopyFiles = QcomIris_Copy
+CopyFiles = QcomIris_Copy, QcomIris_Mft64, QcomIris_Mft32
 
 [QcomIris_Copy]
 QcomIris.sys
+
+[QcomIris_Mft64]
+WinQcomIrisMft.dll
+
+[QcomIris_Mft32]
+WinQcomIrisMft_x86.dll
 
 [QcomIris_Inst.NTARM64.Services]
 AddService = QcomIris, 0x00000002, QcomIris_Svc

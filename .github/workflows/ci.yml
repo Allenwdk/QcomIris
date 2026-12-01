@@ -1,0 +1,114 @@
+name: Build & Test QcomIris
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang 18
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-18
+      - name: Run ASan+UBSan MFT & Bitstream Host Tests
+        run: |
+          clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror \
+            -DWIN_IRIS_MFT_HOST_TEST -Ikmd -Imft -Iinclude \
+            tests/test_win_iris_mft_host.c -o /tmp/test_iris_mft
+          /tmp/test_iris_mft
+      - name: Run ASan+UBSan HFI Gen2 Encoder, ICodecAPI, IYUV->NV12 & D3D11VA Tests
+        run: |
+          clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wextra -Werror \
+            -DWIN_IRIS_MFT_HOST_TEST -Itests/kernel-stub -Ikmd -Imft -Iinclude -Ishim \
+            -c tests/test_iris_enc_d3d11va_host.c -o /tmp/test_iris_enc.o
+          clang-18 -fsanitize=address,undefined -O1 -g -Wall -Wno-unused-parameter \
+            -Itests/kernel-stub -Ikmd -Imft -Iinclude -Ishim \
+            /tmp/test_iris_enc.o src/IrisSession.c src/IrisBuffers.c src/IrisHfi.c src/iris_vpu_buffer.c \
+            -o /tmp/test_iris_enc
+          /tmp/test_iris_enc
+
+  build-iris-mft-arm64x-x86:
+    runs-on: ubuntu-22.04
+    env:
+      LLVM_MINGW_DIR: llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64
+      LLVM_MINGW_URL: https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64.tar.xz
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install llvm-mingw (LLVM 23 ARM64X + i686)
+        run: |
+          mkdir -p /opt/llvm-mingw
+          curl -fsSL "$LLVM_MINGW_URL" | tar -xJf - -C /opt/llvm-mingw --strip-components=1
+          echo "/opt/llvm-mingw/bin" >> "$GITHUB_PATH"
+          aarch64-w64-mingw32-clang --version
+          i686-w64-mingw32-clang --version
+
+      - name: Cross-compile WinQcomIrisMft.dll (ARM64X) & WinQcomIrisMft_x86.dll (32-bit x86)
+        run: |
+          mkdir -p out/iris-mft
+          # 1. ARM64X (Native ARM64 + ARM64EC/x64 zero-translation fat DLL, zero CRT)
+          aarch64-w64-mingw32-clang -marm64x -shared -O2 -ffreestanding -fno-builtin -fno-stack-protector \
+            -Wall -Wextra -Werror \
+            -Ikmd -Imft -Iinclude \
+            mft/WinQcomIrisMft.c mft/WinQcomIrisMft.def \
+            -nostdlib -Wl,--entry=DllMain -Wl,--subsystem,windows \
+            -lkernel32 -larm64ec \
+            -o out/iris-mft/WinQcomIrisMft.dll || \
+          aarch64-w64-mingw32-clang -marm64x -shared -O2 -fno-stack-protector \
+            -Wall -Wextra -Werror \
+            -Ikmd -Imft -Iinclude \
+            mft/WinQcomIrisMft.c mft/WinQcomIrisMft.def \
+            -Wl,--subsystem,windows \
+            -lkernel32 \
+            -o out/iris-mft/WinQcomIrisMft.dll
+
+          # 2. 32-bit x86 WOW64 DLL (strict __stdcall, clean undecorated COM exports, zero CRT)
+          i686-w64-mingw32-clang -shared -O2 -ffreestanding -fno-builtin -fno-stack-protector \
+            -Wall -Wextra -Werror \
+            -Ikmd -Imft -Iinclude \
+            mft/WinQcomIrisMft.c mft/WinQcomIrisMft.def \
+            -nostdlib -Wl,--entry=_DllMain@12 -Wl,--subsystem,windows -Wl,--kill-at -Wl,--enable-stdcall-fixup \
+            -lkernel32 \
+            -o out/iris-mft/WinQcomIrisMft_x86.dll
+
+          ls -la out/iris-mft/
+          file out/iris-mft/WinQcomIrisMft.dll out/iris-mft/WinQcomIrisMft_x86.dll
+
+          # Verify ARM64X hybrid load-config, exports & import hygiene
+          echo "=== ARM64X Verify ==="
+          llvm-readobj --coff-load-config out/iris-mft/WinQcomIrisMft.dll | tee /tmp/arm64x_lc.txt
+          grep -qE "CHPEMetadataPointer|DynamicValueRelocTable" /tmp/arm64x_lc.txt
+          llvm-readobj --coff-exports out/iris-mft/WinQcomIrisMft.dll | tee /tmp/arm64x_exp.txt
+          for sym in DllCanUnloadNow DllGetClassObject DllRegisterServer DllUnregisterServer \
+                     QcomIrisD3d11VaCreateVideoDevice QcomIrisD3d11VaCreateDecoder \
+                     QcomIrisD3d11VaCreateVideoContext QcomIrisD3d11VaCreateOutputView QcomIrisD3d11VaReleaseOutputView; do
+            grep -q "Name: $sym" /tmp/arm64x_exp.txt
+          done
+          llvm-readobj --coff-imports out/iris-mft/WinQcomIrisMft.dll | grep "Name:" | sort -u | tee /tmp/arm64x_imp.txt
+          if grep -iE "libstdc\+\+|libgcc|libwinpthread|libc\+\+|libunwind" /tmp/arm64x_imp.txt; then
+            echo "FAIL: forbidden MinGW runtime import in ARM64X WinQcomIrisMft.dll"
+            exit 1
+          fi
+
+          # Verify 32-bit x86 PE32 header, undecorated exports & import hygiene
+          echo "=== x86 Verify ==="
+          llvm-readobj --file-headers out/iris-mft/WinQcomIrisMft_x86.dll | grep -q "IMAGE_FILE_MACHINE_I386"
+          llvm-readobj --coff-exports out/iris-mft/WinQcomIrisMft_x86.dll | tee /tmp/x86_exp.txt
+          for sym in DllCanUnloadNow DllGetClassObject DllRegisterServer DllUnregisterServer \
+                     QcomIrisD3d11VaCreateVideoDevice QcomIrisD3d11VaCreateDecoder \
+                     QcomIrisD3d11VaCreateVideoContext QcomIrisD3d11VaCreateOutputView QcomIrisD3d11VaReleaseOutputView; do
+            grep -q "Name: $sym$" /tmp/x86_exp.txt
+          done
+          llvm-readobj --coff-imports out/iris-mft/WinQcomIrisMft_x86.dll | grep "Name:" | sort -u | tee /tmp/x86_imp.txt
+          if grep -iE "libstdc\+\+|libgcc|libwinpthread|libc\+\+|libunwind" /tmp/x86_imp.txt; then
+            echo "FAIL: forbidden MinGW runtime import in x86 WinQcomIrisMft_x86.dll"
+            exit 1
+          fi
+          echo "ALL WinQcomIrisMft ARM64X & x86 VERIFICATION GATES PASSED!"
+
+      - name: Upload QcomIris MFT ARM64X & x86 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: qcomiris-mft-arm64x-x86
+          path: out/iris-mft/
