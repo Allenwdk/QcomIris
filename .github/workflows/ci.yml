@@ -48,28 +48,21 @@ jobs:
       - name: Cross-compile WinQcomIrisMft.dll (ARM64X) & WinQcomIrisMft_x86.dll (32-bit x86)
         run: |
           mkdir -p out/iris-mft
-          # 1. ARM64X (Native ARM64 + ARM64EC/x64 zero-translation fat DLL, zero CRT)
-          aarch64-w64-mingw32-clang -marm64x -shared -O2 -ffreestanding -fno-builtin -fno-stack-protector \
-            -Wall -Wextra -Werror \
-            -Ikmd -Imft -Iinclude \
-            mft/WinQcomIrisMft.c mft/WinQcomIrisMft.def \
-            -nostdlib -Wl,--entry=DllMain -Wl,--subsystem,windows \
-            -lkernel32 -larm64ec \
-            -o out/iris-mft/WinQcomIrisMft.dll || \
+          # 1. ARM64X (Native ARM64 + ARM64EC/x64 zero-translation fat DLL)
           aarch64-w64-mingw32-clang -marm64x -shared -O2 -fno-stack-protector \
             -Wall -Wextra -Werror \
             -Ikmd -Imft -Iinclude \
             mft/WinQcomIrisMft.c mft/WinQcomIrisMft.def \
-            -Wl,--subsystem,windows \
+            -static-libgcc -Wl,--subsystem,windows \
             -lkernel32 \
             -o out/iris-mft/WinQcomIrisMft.dll
 
-          # 2. 32-bit x86 WOW64 DLL (strict __stdcall, clean undecorated COM exports, zero CRT)
-          i686-w64-mingw32-clang -shared -O2 -ffreestanding -fno-builtin -fno-stack-protector \
+          # 2. 32-bit x86 WOW64 DLL (strict __stdcall, clean undecorated COM exports)
+          i686-w64-mingw32-clang -shared -O2 -fno-stack-protector \
             -Wall -Wextra -Werror \
             -Ikmd -Imft -Iinclude \
             mft/WinQcomIrisMft.c mft/WinQcomIrisMft.def \
-            -nostdlib -Wl,--entry=_DllMain@12 -Wl,--subsystem,windows -Wl,--kill-at -Wl,--enable-stdcall-fixup \
+            -static-libgcc -Wl,--subsystem,windows -Wl,--kill-at -Wl,--enable-stdcall-fixup \
             -lkernel32 \
             -o out/iris-mft/WinQcomIrisMft_x86.dll
 
