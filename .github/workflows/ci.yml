@@ -7,7 +7,7 @@ on:
 
 jobs:
   host-tests:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install Clang 18
@@ -30,7 +30,7 @@ jobs:
           /tmp/test_iris_enc
 
   build-iris-mft-arm64x-x86:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     env:
       LLVM_MINGW_DIR: llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64
       LLVM_MINGW_URL: https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64.tar.xz
@@ -38,9 +38,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install llvm-mingw (LLVM 23 ARM64X + i686)
         run: |
-          mkdir -p /opt/llvm-mingw
+          sudo mkdir -p /opt/llvm-mingw && sudo chown runner:runner /opt/llvm-mingw
           curl -fsSL "$LLVM_MINGW_URL" | tar -xJf - -C /opt/llvm-mingw --strip-components=1
           echo "/opt/llvm-mingw/bin" >> "$GITHUB_PATH"
+          export PATH="/opt/llvm-mingw/bin:$PATH"
           aarch64-w64-mingw32-clang --version
           i686-w64-mingw32-clang --version
 
