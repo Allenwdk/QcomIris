@@ -44,8 +44,9 @@
 /* Sentinel for "use codec default" on profile / level fields */
 #define IRIS_ENC_DEFAULT_PARAM          0xFFFFFFFFU
 
-/* Flags for IRIS_ENC_CONFIG_REQ */
+/* Flags for IRIS_ENC_CREATE_REQ and IRIS_ENC_CONFIG_REQ */
 #define IRIS_ENC_CFG_PREPEND_SPSPPS     (1U << 0)
+#define IRIS_ENC_CFG_P010               (1U << 1)
 
 /* Flags for IRIS_ENC_SUBMIT_REQ */
 #define IRIS_ENC_FLAG_FORCE_KEYFRAME    (1U << 0)
@@ -119,22 +120,22 @@ typedef struct _WIN_IRIS_DECODE_RESP {
     uint32_t irq_count;
 } WIN_IRIS_DECODE_RESP;
 
-/* ---- Hardware Video Encoder (H.264 / HEVC, NV12 -> Annex-B) IOCTL Payloads ---- */
+/* ---- Hardware Video Encoder (H.264 / HEVC, NV12 / P010 -> Annex-B) IOCTL Payloads ---- */
 
 typedef struct _IRIS_ENC_CREATE_REQ {
     uint32_t codec;             /* IRIS_CODEC_H264 or IRIS_CODEC_HEVC */
     uint32_t width;             /* raw frame width (64..4096, even) */
     uint32_t height;            /* raw frame height (64..2304, even) */
     uint32_t fps;               /* target frame rate (1..120, 0 = default 30) */
-    uint32_t flags;
+    uint32_t flags;             /* IRIS_ENC_CFG_* */
 } IRIS_ENC_CREATE_REQ;
 
 typedef struct _IRIS_ENC_CREATE_RESP {
     int32_t  status;            /* 0 = OK, negative = -errno */
     uint32_t session_handle;    /* 1..MAX_SESSIONS */
-    uint32_t aligned_stride;    /* NV12 luma/chroma row stride (128-byte aligned) */
-    uint32_t aligned_scanline;  /* NV12 luma scanlines (32-line aligned) */
-    uint32_t nv12_buf_size;     /* aligned NV12 input buffer size in bytes */
+    uint32_t aligned_stride;    /* NV12 (128B-aligned) or P010 (256B-aligned) row stride */
+    uint32_t aligned_scanline;  /* luma scanlines (32-line aligned) */
+    uint32_t nv12_buf_size;     /* aligned NV12/P010 input buffer size in bytes */
     uint32_t bitstream_buf_size;/* Annex-B output buffer capacity in bytes */
 } IRIS_ENC_CREATE_RESP;
 
@@ -142,7 +143,7 @@ typedef struct _IRIS_ENC_CONFIG_REQ {
     uint32_t session_handle;
     uint32_t width;             /* raw width (0 = keep current) */
     uint32_t height;            /* raw height (0 = keep current) */
-    uint32_t stride;            /* 0 = auto 128-byte aligned */
+    uint32_t stride;            /* 0 = auto 128B-aligned (NV12) or 256B-aligned (P010) */
     uint32_t scanline;          /* 0 = auto 32-line aligned */
     uint32_t fps;               /* 0 = keep current */
     uint32_t bitrate_bps;       /* HFI_PROP_TOTAL_BITRATE (0 = default 20 Mbps) */
@@ -164,16 +165,16 @@ typedef struct _IRIS_ENC_CONFIG_RESP {
 
 /*
  * Variable-length METHOD_BUFFERED payload for IOCTL_IRIS_ENC_SUBMIT_FRAME:
- *   Input buffer:  IRIS_ENC_SUBMIT_REQ followed by `in_bytes` of NV12 pixel data.
+ *   Input buffer:  IRIS_ENC_SUBMIT_REQ followed by `in_bytes` of NV12 or P010 pixel data.
  *   Output buffer: IRIS_ENC_SUBMIT_RESP followed by `out_bytes` of H.264/HEVC Annex-B bitstream.
  */
 typedef struct _IRIS_ENC_SUBMIT_REQ {
     uint32_t session_handle;
     uint32_t flags;             /* IRIS_ENC_FLAG_FORCE_KEYFRAME | IRIS_ENC_FLAG_DRAIN */
     uint64_t timestamp_us;
-    uint32_t in_stride;         /* caller NV12 stride in bytes (0 = width) */
-    uint32_t in_scanline;       /* caller NV12 luma rows (0 = height) */
-    uint32_t in_bytes;          /* NV12 payload bytes following this header */
+    uint32_t in_stride;         /* caller row stride in bytes (0 = width for NV12, width*2 for P010) */
+    uint32_t in_scanline;       /* caller luma rows (0 = height) */
+    uint32_t in_bytes;          /* NV12/P010 payload bytes following this header */
     uint32_t reserved;
 } IRIS_ENC_SUBMIT_REQ;
 

@@ -123,10 +123,11 @@ struct qcom_iris_session {
     enum qcom_iris_session_state state;
     uint32_t sub_state;
     uint32_t num_vpp_pipe;
-    /* decoder: src the bitstream, dst NV12; encoder: src NV12 (raw), dst the bitstream */
+    /* decoder: src the bitstream, dst NV12/P010; encoder: src NV12/P010 (raw), dst the bitstream */
     uint32_t src_width, src_height, dst_width, dst_height;
     uint32_t crop_left, crop_top, crop_width, crop_height;
     uint32_t enc_raw_width, enc_raw_height, enc_stride, enc_scanline;
+    bool enc_is_p010;
     uint32_t frame_rate, operating_rate;
     uint32_t color_primaries, transfer, matrix, full_range;   /* HFI values; 0 reserved: none given */
     bool color_described;
@@ -164,7 +165,7 @@ int qcom_iris_decoder_resume(struct qcom_iris_session *);
 struct qcom_iris_enc_config {
     uint32_t width;
     uint32_t height;
-    uint32_t stride;                 /* 0 = auto ALIGN_UP(width, 128); otherwise must be 128-byte aligned >= width */
+    uint32_t stride;                 /* 0 = auto ALIGN_UP(width, 128) for NV12 or ALIGN_UP(width*2, 256) for P010 */
     uint32_t scanline;               /* 0 = auto ALIGN_UP(height, 32); otherwise must be 32-line aligned >= height */
     uint32_t frame_rate;             /* fps (1..120, 0 = default 30) */
     uint32_t bitrate_bps;            /* HFI_PROP_TOTAL_BITRATE (1..245000000, 0 = default 20000000) */
@@ -173,6 +174,7 @@ struct qcom_iris_enc_config {
     uint32_t profile;                /* V4L2 H.264/HEVC profile enum; ~0u = codec default */
     uint32_t level;                  /* V4L2 H.264/HEVC level enum; ~0u = codec default */
     bool     prepend_sps_pps_to_idr; /* HFI_SEQ_HEADER_PREFIX_WITH_SYNC_FRAME vs JOINED_WITH_1ST_FRAME */
+    bool     is_p010;                /* true = 10-bit P010 HEVC Main10 input (rejected on H.264); false = 8-bit NV12 */
 };
 
 /* Encoder: the raw input format (NV12, stride and scanlines of the surface), the coded size and frame rate. */

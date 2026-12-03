@@ -821,14 +821,15 @@ static int iris_enc_start_streaming(IRIS_EXT *e, IRIS_USER_SESSION *us) {
     return rc;
 }
 
-static int iris_pack_nv12_to_dma(uint8_t *dst, uint32_t dst_cap, uint32_t dst_stride, uint32_t dst_scanline,
-                                 const uint8_t *src, uint32_t src_bytes, uint32_t width, uint32_t height,
-                                 uint32_t src_stride, uint32_t src_scanline) {
+static int iris_pack_yuv_to_dma(uint8_t *dst, uint32_t dst_cap, uint32_t dst_stride, uint32_t dst_scanline,
+                                const uint8_t *src, uint32_t src_bytes, uint32_t width, uint32_t height,
+                                uint32_t src_stride, uint32_t src_scanline, BOOLEAN is_p010) {
     if (!dst || !src || width == 0U || height == 0U || (height & 1U)) return -22;
-    if (src_stride == 0U) src_stride = width;
+    uint32_t row_bytes = is_p010 ? (width * 2U) : width;
+    if (src_stride == 0U) src_stride = row_bytes;
     if (src_scanline == 0U) src_scanline = height;
-    if (src_stride < width || src_scanline < height) return -22;
-    if (dst_stride < width || dst_scanline < height) return -22;
+    if (src_stride < row_bytes || src_scanline < height) return -22;
+    if (dst_stride < row_bytes || dst_scanline < height) return -22;
 
     uint64_t dst_need = (uint64_t)dst_stride * (uint64_t)dst_scanline +
                         (uint64_t)dst_stride * (uint64_t)(dst_scanline / 2U);
@@ -842,13 +843,13 @@ static int iris_pack_nv12_to_dma(uint8_t *dst, uint32_t dst_cap, uint32_t dst_st
     }
     memset(dst, 0, (size_t)dst_need);
     for (uint32_t y = 0; y < height; y++) {
-        memcpy(dst + (size_t)y * dst_stride, src + (size_t)y * src_stride, width);
+        memcpy(dst + (size_t)y * dst_stride, src + (size_t)y * src_stride, row_bytes);
     }
     uint8_t *dst_uv = dst + (size_t)dst_stride * dst_scanline;
     const uint8_t *src_uv = src + (size_t)src_uv_off;
     uint32_t uv_rows = height / 2U;
     for (uint32_t y = 0; y < uv_rows; y++) {
-        memcpy(dst_uv + (size_t)y * dst_stride, src_uv + (size_t)y * src_stride, width);
+        memcpy(dst_uv + (size_t)y * dst_stride, src_uv + (size_t)y * src_stride, row_bytes);
     }
     return 0;
 }
@@ -1074,7 +1075,7 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
             resp->out_height     = us->sc_info.output_height;
             resp->crop_width     = us->sc_info.crop_width ? us->sc_info.crop_width : us->sc_info.coded_width;
             resp->crop_height    = us->sc_info.crop_height ? us->sc_info.crop_height : us->sc_info.coded_height;
-            resp->bit_depth      = us->sc_info.bit_depth ? us->sc_info.bit_depth : 8U;
+            resp->bit_depth      = ((us->sc_info.bit_depth & 0xFFFFU) == 10U) ? 10U : 8U;
             resp->picture_type   = us->last_out.picture_type;
             resp->out_bytes      = got;
             resp->timestamp_us   = us->last_out.timestamp;
@@ -1168,6 +1169,7 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                     cfg.profile    = IRIS_ENC_DEFAULT_PARAM;
                     cfg.level      = IRIS_ENC_DEFAULT_PARAM;
                     cfg.prepend_sps_pps_to_idr = (req.flags & IRIS_ENC_CFG_PREPEND_SPSPPS) != 0U;
+                    cfg.is_p010    = (req.flags & IRIS_ENC_CFG_P010) != 0U;
                     rc = qcom_iris_encoder_configure(&us->sess, &cfg);
                 }
                 if (rc != 0) {
@@ -1222,6 +1224,8 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
             cfg.profile      = req.profile;
             cfg.level        = req.level;
             cfg.prepend_sps_pps_to_idr = (req.flags & IRIS_ENC_CFG_PREPEND_SPSPPS) != 0U;
+            cfg.is_p010      = ((req.flags & IRIS_ENC_CFG_P010) != 0U) ||
+                               (us->sess.codec == QcomIrisCodecHevc && req.profile == QcomIrisHevcProfileMain10);
             rc = qcom_iris_encoder_configure(&us->sess, &cfg);
             if (rc == 0) rc = iris_enc_start_streaming(e, us);
         } else {
@@ -1272,11 +1276,12 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
             rc = iris_enc_start_streaming(e, us);
         }
         if (rc == 0 && req.in_bytes > 0U) {
-            rc = iris_pack_nv12_to_dma((uint8_t *)us->in_buf.va, us->in_buf.bytes,
-                                       us->sess.enc_stride, us->sess.enc_scanline,
-                                       in_copy, req.in_bytes,
-                                       us->sess.enc_raw_width, us->sess.enc_raw_height,
-                                       req.in_stride, req.in_scanline);
+            rc = iris_pack_yuv_to_dma((uint8_t *)us->in_buf.va, us->in_buf.bytes,
+                                      us->sess.enc_stride, us->sess.enc_scanline,
+                                      in_copy, req.in_bytes,
+                                      us->sess.enc_raw_width, us->sess.enc_raw_height,
+                                      req.in_stride, req.in_scanline,
+                                      us->sess.enc_is_p010 ? TRUE : FALSE);
             if (rc == 0) {
                 clean_to_poc(us->in_buf.va, us->enc_nv12_size);
                 if (req.flags & IRIS_ENC_FLAG_FORCE_KEYFRAME) {

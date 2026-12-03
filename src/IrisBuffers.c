@@ -132,6 +132,8 @@ static u32 iris_enc_bitstream_buffer_size(struct iris_inst *inst)
         bitstream_size = (bitstream_size >> 2);
     if ((!frame_rc || bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ) && bitstream_size < yuv_size)
         bitstream_size = (bitstream_size << 1);
+    if (inst->fmt_src && inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010)
+        bitstream_size = (bitstream_size * 5) / 4;
     return ALIGN(bitstream_size, 4096);
 }
 
@@ -150,7 +152,9 @@ int iris_get_buffer_size(struct iris_inst *inst, enum iris_buffer_type buffer_ty
         }
     }
     switch (buffer_type) {
-    case BUF_INPUT: return (int)iris_yuv_buffer_size_nv12(inst);
+    case BUF_INPUT:
+        return (int)(inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 ? iris_yuv_buffer_size_p010(inst)
+                                                                               : iris_yuv_buffer_size_nv12(inst));
     case BUF_OUTPUT: return (int)iris_enc_bitstream_buffer_size(inst);
     default: return 0;
     }
@@ -181,7 +185,7 @@ static void view(struct view *v, const struct qcom_iris_buffer_query *q)
     v->dst.fmt.pix_mp.width = q->dst_width;
     v->dst.fmt.pix_mp.height = q->dst_height;
     if (q->encoder) {
-        v->src.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+        v->src.fmt.pix_mp.pixelformat = q->ten_bit ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
         v->dst.fmt.pix_mp.pixelformat = v->inst.codec;
     } else {
         v->src.fmt.pix_mp.pixelformat = v->inst.codec;

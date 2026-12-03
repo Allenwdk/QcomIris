@@ -9,11 +9,13 @@
  *   - ID3D11VideoContext ({61F21C45-3C0E-4A74-9CEA-67100D9AD5E4})
  *
  * Supported DXVA2 / D3D11VA VLD profiles:
- *   - D3D11_DECODER_PROFILE_H264_VLD_NOFGT   (NV12)
- *   - D3D11_DECODER_PROFILE_HEVC_VLD_MAIN    (NV12)
- *   - D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10  (P010 / NV12)
- *   - D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0 (NV12)
- *   - D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0 (NV12 / P010)
+ *   - D3D11_DECODER_PROFILE_H264_VLD_NOFGT         (NV12)
+ *   - D3D11_DECODER_PROFILE_H264_VLD_FGT           (NV12)
+ *   - D3D11_DECODER_PROFILE_HEVC_VLD_MAIN          (NV12)
+ *   - D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10        (P010 / NV12)
+ *   - D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0       (NV12)
+ *   - D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2 (P010 / NV12)
+ *   - D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0       (NV12 / P010)
  *
  * Designed to be included after Win32/COM base types, guid_eq(), mft_alloc/free,
  * mft_dev_open/close/ioctl, and iris_normalize_bitstream() in WinQcomIrisMft.c.
@@ -24,11 +26,13 @@ static const GUID IID_ID3D11VideoDevice_g  = { 0x10EC4D5BU, 0x975AU, 0x4689U, {0
 static const GUID IID_ID3D11VideoDecoder_g = { 0x3C9C5B51U, 0x995DU, 0x48D1U, {0x9B,0x8D,0xFA,0x5C,0xAE,0xDE,0xD6,0x5C} };
 static const GUID IID_ID3D11VideoContext_g = { 0x61F21C45U, 0x3C0EU, 0x4A74U, {0x9C,0xEA,0x67,0x10,0x0D,0x9A,0xD5,0xE4} };
 
-static const GUID D3D11_DECODER_PROFILE_H264_VLD_NOFGT_g   = { 0x1B81BE68U, 0xA0C7U, 0x11D3U, {0xB9,0x84,0x00,0xC0,0x4F,0x2E,0x73,0xC5} };
-static const GUID D3D11_DECODER_PROFILE_HEVC_VLD_MAIN_g    = { 0x5B11D51BU, 0x2F4CU, 0x4452U, {0xBC,0xC3,0x09,0xF2,0xA1,0x16,0x0C,0xC0} };
-static const GUID D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_g  = { 0x107AF0E0U, 0xEF1AU, 0x4D19U, {0xAB,0xA8,0x67,0xA1,0x63,0x07,0x3D,0x13} };
-static const GUID D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0_g = { 0x463707F8U, 0xA1D0U, 0x4585U, {0x87,0x6D,0x83,0xAA,0x6D,0x60,0xB8,0x9E} };
-static const GUID D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0_g = { 0xB8BE4CCBU, 0xCF53U, 0x46BAU, {0x8D,0x59,0xD6,0xB8,0xA6,0xDA,0x5D,0x2A} };
+static const GUID D3D11_DECODER_PROFILE_H264_VLD_NOFGT_g         = { 0x1B81BE68U, 0xA0C7U, 0x11D3U, {0xB9,0x84,0x00,0xC0,0x4F,0x2E,0x73,0xC5} };
+static const GUID D3D11_DECODER_PROFILE_H264_VLD_FGT_g           = { 0x1B81BE69U, 0xA0C7U, 0x11D3U, {0xB9,0x84,0x00,0xC0,0x4F,0x2E,0x73,0xC5} };
+static const GUID D3D11_DECODER_PROFILE_HEVC_VLD_MAIN_g          = { 0x5B11D51BU, 0x2F4CU, 0x4452U, {0xBC,0xC3,0x09,0xF2,0xA1,0x16,0x0C,0xC0} };
+static const GUID D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_g        = { 0x107AF0E0U, 0xEF1AU, 0x4D19U, {0xAB,0xA8,0x67,0xA1,0x63,0x07,0x3D,0x13} };
+static const GUID D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0_g       = { 0x463707F8U, 0xA1D0U, 0x4585U, {0x87,0x6D,0x83,0xAA,0x6D,0x60,0xB8,0x9E} };
+static const GUID D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2_g = { 0xA4C749EFU, 0x6ECFU, 0x48AAU, {0x84,0x48,0x50,0xA7,0xA1,0x16,0x5F,0xF7} };
+static const GUID D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0_g       = { 0xB8BE4CCBU, 0xCF53U, 0x46BAU, {0x8D,0x59,0xD6,0xB8,0xA6,0xDA,0x5D,0x2A} };
 
 /* ConfigBitstreamEncryption / DXVA_NoEncrypt */
 static const GUID DXVA_NoEncrypt_g = { 0x1B81BE64U, 0xA0C7U, 0x11D3U, {0xB9,0x84,0x00,0xC0,0x4F,0x2E,0x73,0xC5} };
@@ -216,17 +220,20 @@ struct QcomIrisD3d11VideoContextVtbl {
 };
 
 /* ---- Profile Mapping Table ---- */
-static const GUID *const g_IrisD3d11Profiles[5] = {
+static const GUID *const g_IrisD3d11Profiles[7] = {
     &D3D11_DECODER_PROFILE_H264_VLD_NOFGT_g,
+    &D3D11_DECODER_PROFILE_H264_VLD_FGT_g,
     &D3D11_DECODER_PROFILE_HEVC_VLD_MAIN_g,
     &D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_g,
     &D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0_g,
+    &D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2_g,
     &D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0_g,
 };
 
 static int iris_d3d11_profile_to_codec(REFGUID profile, uint32_t *out_codec, int *out_10bit) {
     if (!profile) return 0;
-    if (guid_eq(profile, &D3D11_DECODER_PROFILE_H264_VLD_NOFGT_g)) {
+    if (guid_eq(profile, &D3D11_DECODER_PROFILE_H264_VLD_NOFGT_g) ||
+        guid_eq(profile, &D3D11_DECODER_PROFILE_H264_VLD_FGT_g)) {
         if (out_codec) *out_codec = IRIS_CODEC_H264;
         if (out_10bit) *out_10bit = 0;
         return 1;
@@ -244,6 +251,11 @@ static int iris_d3d11_profile_to_codec(REFGUID profile, uint32_t *out_codec, int
     if (guid_eq(profile, &D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0_g)) {
         if (out_codec) *out_codec = IRIS_CODEC_VP9;
         if (out_10bit) *out_10bit = 0;
+        return 1;
+    }
+    if (guid_eq(profile, &D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2_g)) {
+        if (out_codec) *out_codec = IRIS_CODEC_VP9;
+        if (out_10bit) *out_10bit = 1;
         return 1;
     }
     if (guid_eq(profile, &D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0_g)) {
@@ -443,7 +455,12 @@ static HRESULT WINAPI D3d11Dev_CreateVideoDecoder(QcomIrisD3d11VideoDevice *self
     dec->codec          = codec;
     dec->h_dev          = h_dev;
     dec->session_handle = resp.session_handle;
-    dec->out_stride     = resp.output_width ? resp.output_width : ((pDesc->SampleWidth + 127U) & ~127U);
+    uint32_t def_stride = (pDesc->OutputFormat == DXGI_FORMAT_P010)
+                          ? ((pDesc->SampleWidth * 2U + 255U) & ~255U)
+                          : ((pDesc->SampleWidth + 127U) & ~127U);
+    dec->out_stride     = (pDesc->OutputFormat == DXGI_FORMAT_P010 && resp.output_width < def_stride)
+                          ? def_stride
+                          : (resp.output_width ? resp.output_width : def_stride);
     dec->out_height     = resp.output_height ? resp.output_height : ((pDesc->SampleHeight + 31U) & ~31U);
     *ppDecoder          = dec;
     return S_OK;
@@ -612,7 +629,9 @@ static HRESULT WINAPI D3d11Ctx_SubmitDecoderBuffers(QcomIrisD3d11VideoContext *s
         return E_INVALIDARG;
 
     size_t req_cap = sizeof(WIN_IRIS_DECODE_REQ) + (size_t)bs_len + 64U;
-    size_t out_est = (size_t)dec->out_stride * (size_t)dec->out_height * 2U + sizeof(WIN_IRIS_DECODE_RESP);
+    uint32_t p010_stride = (dec->desc.SampleWidth * 2U + 255U) & ~255U;
+    uint32_t est_stride = (dec->out_stride > p010_stride) ? dec->out_stride : p010_stride;
+    size_t out_est = (size_t)est_stride * (size_t)dec->out_height * 3U / 2U + 4096U + sizeof(WIN_IRIS_DECODE_RESP);
     size_t need = (req_cap > out_est) ? req_cap : out_est;
     if (need > dec->io_cap) {
         mft_free(dec->io_buf);
