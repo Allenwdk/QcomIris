@@ -1,5 +1,8 @@
 # QcomIris
 
+> [!CAUTION]
+> **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
+
 Qualcomm SM8550 Iris VPU Gen2 hardware video decode/encode kernel driver (`H.264`, `HEVC`, `VP9`, `AV1`, v2.3.0) and Media Foundation Transform (`WinQcomIrisMft.dll`, ARM64X + x86) for Windows 11 ARM64 on Xiaomi Pad 6S Pro (`sheng`).
 
 ## Highlights
