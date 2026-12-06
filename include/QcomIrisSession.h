@@ -69,8 +69,8 @@ struct qcom_iris_frame {
 struct qcom_iris_stream_info {
     uint32_t coded_width, coded_height;       /* the bitstream resolution */
     uint32_t crop_left, crop_top, crop_width, crop_height;
-    uint32_t output_width, output_height;     /* the output format: width aligned to 128, height to 32; NV12, or P010 (two bytes a
-                                               * sample, rows of the width x 2 aligned to 256) when bit_depth says 10 */
+    uint32_t output_width, output_height;     /* the output format in pixels: width aligned to 128, height to 32 */
+    uint32_t output_stride;                   /* byte stride per Y/UV row: ALIGN_UP(w,128) for NV12, ALIGN_UP(w*2,256) for P010 */
     uint32_t output_size;                     /* bytes of one output buffer */
     uint32_t output_min_count;                /* buffers the client must give */
     uint32_t bit_depth, color_info, profile, level;
@@ -103,7 +103,7 @@ struct qcom_iris_cap_value {
 };
 struct qcom_iris_subscription {
     uint32_t bitstream_resolution, crop_offsets[2], bit_depth, coded_frames, fw_min_count, pic_order_cnt, color_info, profile, level,
-        tier;
+        tier, film_grain, super_block;
 };
 enum {QcomIrisInternalMax = 64};
 struct qcom_iris_internal {
@@ -123,8 +123,8 @@ struct qcom_iris_session {
     enum qcom_iris_session_state state;
     uint32_t sub_state;
     uint32_t num_vpp_pipe;
-    /* decoder: src the bitstream, dst NV12/P010; encoder: src NV12/P010 (raw), dst the bitstream */
-    uint32_t src_width, src_height, dst_width, dst_height;
+    /* decoder: src the bitstream, dst NV12/P010 (dst_width in pixels, dst_stride in bytes); encoder: src NV12/P010, dst bitstream */
+    uint32_t src_width, src_height, dst_width, dst_height, dst_stride;
     uint32_t crop_left, crop_top, crop_width, crop_height;
     uint32_t enc_raw_width, enc_raw_height, enc_stride, enc_scanline;
     bool enc_is_p010;

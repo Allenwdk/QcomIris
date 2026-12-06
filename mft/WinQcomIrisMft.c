@@ -38,11 +38,13 @@ typedef void    *HANDLE, *LPVOID, *HMODULE;
 #define E_INVALIDARG    ((HRESULT)0x80070057L)
 #define CLASS_E_CLASSNOTAVAILABLE ((HRESULT)0x80040111L)
 #define MF_E_TRANSFORM_TYPE_NOT_SET          ((HRESULT)0xC00D6D60L)
+#define MF_E_TRANSFORM_STREAM_CHANGE         ((HRESULT)0xC00D6D61L)
 #define MF_E_TRANSFORM_NEED_MORE_INPUT       ((HRESULT)0xC00D6D72L)
 #define MF_E_NO_MORE_TYPES                   ((HRESULT)0xC00D36B9L)
 #define MF_E_INVALIDSTREAMNUMBER             ((HRESULT)0xC00D36B3L)
 #define MF_E_INVALIDMEDIATYPE                ((HRESULT)0xC00D36B4L)
 #define MF_E_NOTACCEPTING                    ((HRESULT)0xC00D36B5L)
+#define MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE 0x00000100U
 #define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
 
 typedef struct _GUID { uint32_t Data1; uint16_t Data2; uint16_t Data3; uint8_t Data4[8]; } GUID;
@@ -87,11 +89,13 @@ typedef void    *HANDLE, *LPVOID, *HMODULE;
 #define E_INVALIDARG    ((HRESULT)0x80070057L)
 #define CLASS_E_CLASSNOTAVAILABLE ((HRESULT)0x80040111L)
 #define MF_E_TRANSFORM_TYPE_NOT_SET          ((HRESULT)0xC00D6D60L)
+#define MF_E_TRANSFORM_STREAM_CHANGE         ((HRESULT)0xC00D6D61L)
 #define MF_E_TRANSFORM_NEED_MORE_INPUT       ((HRESULT)0xC00D6D72L)
 #define MF_E_NO_MORE_TYPES                   ((HRESULT)0xC00D36B9L)
 #define MF_E_INVALIDSTREAMNUMBER             ((HRESULT)0xC00D36B3L)
 #define MF_E_INVALIDMEDIATYPE                ((HRESULT)0xC00D36B4L)
 #define MF_E_NOTACCEPTING                    ((HRESULT)0xC00D36B5L)
+#define MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE 0x00000100U
 #define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
 
 typedef struct _GUID { uint32_t Data1; uint16_t Data2; uint16_t Data3; uint8_t Data4[8]; } GUID;
@@ -190,6 +194,7 @@ static const GUID MF_MT_FRAME_RATE_g           = { 0xC459A2E8U, 0x3D2CU, 0x4E44U
 static const GUID MF_MT_INTERLACE_MODE_g       = { 0xE2724BB8U, 0xE676U, 0x4806U, {0xB4,0xB2,0xA8,0xD6,0xEF,0xB4,0x4C,0xCD} };
 static const GUID MF_MT_MPEG2_PROFILE_g        = { 0xAD76A80BU, 0x2D5CU, 0x4E0BU, {0xB3,0x75,0x64,0xE5,0x20,0x13,0x70,0x36} };
 static const GUID MF_MT_MPEG2_LEVEL_g          = { 0x96F66574U, 0x11C5U, 0x4015U, {0x86,0x66,0xBF,0xF5,0x16,0x43,0x6D,0xA7} };
+static const GUID MF_MT_MPEG_SEQUENCE_HEADER_g = { 0x3C036DE7U, 0x3AD0U, 0x4C9EU, {0x92,0x16,0xEE,0x6D,0x6A,0xC2,0x1C,0xB3} };
 static const GUID MFSampleExtension_CleanPoint_g        = { 0x9CDF01D8U, 0xA0F0U, 0x43BAU, {0xB0,0x77,0xEA,0xA0,0x6C,0xBD,0x72,0x8A} };
 static const GUID MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_g   = { 0x53476A11U, 0x3F13U, 0x49FBU, {0xAC,0x42,0xEE,0x27,0x33,0xC9,0x67,0x41} };
 static const GUID MF_SA_D3D11_AWARE_g                   = { 0x206B4FC8U, 0xFCF9U, 0x4C51U, {0xAF,0xE3,0x97,0x64,0x36,0x9E,0x33,0xA0} };
@@ -280,11 +285,18 @@ typedef struct IMFAttributesVtbl {
     HRESULT (WINAPI *GetUINT64)(void *, REFGUID, UINT64 *);
     HRESULT (WINAPI *GetDouble)(void *, REFGUID, double *);
     HRESULT (WINAPI *GetGUID)(void *, REFGUID, GUID *);
-    void   *pad1[10];
-    HRESULT (WINAPI *SetUINT32)(void *, REFGUID, UINT32);
-    HRESULT (WINAPI *SetUINT64)(void *, REFGUID, UINT64);
-    HRESULT (WINAPI *SetDouble)(void *, REFGUID, double);
-    HRESULT (WINAPI *SetGUID)(void *, REFGUID, REFGUID);
+    void   *pad_str[3];                                                   /* slots 11..13 */
+    HRESULT (WINAPI *GetBlobSize)(void *, REFGUID, UINT32 *);             /* slot 14 */
+    HRESULT (WINAPI *GetBlob)(void *, REFGUID, BYTE *, UINT32, UINT32 *); /* slot 15 */
+    void   *pad_mid[5];                                                   /* slots 16..20 */
+    HRESULT (WINAPI *SetUINT32)(void *, REFGUID, UINT32);                 /* slot 21 */
+    HRESULT (WINAPI *SetUINT64)(void *, REFGUID, UINT64);                 /* slot 22 */
+    HRESULT (WINAPI *SetDouble)(void *, REFGUID, double);                 /* slot 23 */
+    HRESULT (WINAPI *SetGUID)(void *, REFGUID, REFGUID);                  /* slot 24 */
+    void   *pad_setstr;                                                   /* slot 25 */
+    HRESULT (WINAPI *SetBlob)(void *, REFGUID, const BYTE *, UINT32);     /* slot 26 */
+    void   *pad_tail[5];                                                  /* slots 27..31 */
+    HRESULT (WINAPI *CopyAllItems)(void *, void *);                       /* slot 32 */
 } IMFAttributesVtbl;
 typedef struct IMFMediaType { IMFAttributesVtbl *lpVtbl; } IMFMediaType;
 
@@ -441,20 +453,34 @@ typedef struct IrisMft {
     const IMFTransformVtbl *lpVtbl;
     volatile long ref_cnt;
     IMFMediaType *attrs;
+    IMFMediaType *in_mt;
     QcomMfDxgiDeviceManager *dxgi_mgr;
     HANDLE   h_dev;
     uint32_t session_handle;
     uint32_t codec;
     uint32_t width;
     uint32_t height;
+    uint32_t negotiated_w;
+    uint32_t negotiated_h;
+    int      negotiated_p010;
     uint32_t out_stride;
     uint32_t out_height;
     uint32_t out_bytes;
     int      out_is_p010;
     int      in_type_set;
     int      out_type_set;
+    int      format_changed;
+    int      draining;
     int      have_frame;
     int64_t  frame_ts_100ns;
+    uint8_t *extradata;
+    size_t   extradata_len;
+    int      extradata_sent;
+    QcomD3d11Texture2D *staging_tex;
+    QcomD3d11Device    *staging_dev;
+    uint32_t staging_w;
+    uint32_t staging_h;
+    uint32_t staging_fmt;
     uint8_t *io_buf;
     size_t   io_cap;
     uint8_t *out_pix;
@@ -499,6 +525,17 @@ static int subtype_to_codec(const GUID *sub, uint32_t *out_codec) {
     return 0;
 }
 
+static void iris_mft_release_staging(IrisMft *self) {
+    if (self->staging_tex) {
+        self->staging_tex->lpVtbl->Release(self->staging_tex);
+        self->staging_tex = NULL;
+    }
+    self->staging_dev = NULL;
+    self->staging_w   = 0U;
+    self->staging_h   = 0U;
+    self->staging_fmt = 0U;
+}
+
 static void iris_mft_close_session(IrisMft *self) {
     if (self->h_dev && self->h_dev != INVALID_HANDLE_VALUE && self->session_handle) {
         WIN_IRIS_CLOSE_REQ req = { self->session_handle, 0U };
@@ -506,7 +543,10 @@ static void iris_mft_close_session(IrisMft *self) {
         (void)mft_dev_ioctl(self->h_dev, IOCTL_IRIS_CLOSE_SESSION, &req, sizeof(req), NULL, 0, &ret);
         self->session_handle = 0U;
     }
-    self->have_frame = 0;
+    self->have_frame     = 0;
+    self->draining       = 0;
+    self->format_changed = 0;
+    self->extradata_sent = 0;
 }
 
 static int iris_mft_ensure_session(IrisMft *self) {
@@ -541,13 +581,22 @@ static HRESULT WINAPI Mft_QueryInterface(IrisMft *self, REFIID riid, void **ppv)
 static ULONG WINAPI Mft_AddRef(IrisMft *self) { return (ULONG)__atomic_add_fetch(&self->ref_cnt, 1, __ATOMIC_RELAXED); }
 
 #ifdef WIN_IRIS_MFT_HOST_TEST
-/* Lightweight in-memory IMFAttributes COM object for ASan+UBSan host verification of GetAttributes() */
+/* Lightweight in-memory IMFAttributes / IMFMediaType COM object for ASan+UBSan host verification */
 typedef struct IrisHostAttrs {
     IMFAttributesVtbl *lpVtbl;
     volatile long ref_cnt;
-    GUID   keys[8];
-    UINT32 vals[8];
-    uint32_t count;
+    GUID   u32_keys[8];
+    UINT32 u32_vals[8];
+    uint32_t u32_count;
+    GUID   u64_keys[4];
+    UINT64 u64_vals[4];
+    uint32_t u64_count;
+    GUID   guid_keys[4];
+    GUID   guid_vals[4];
+    uint32_t guid_count;
+    GUID   blob_key;
+    uint8_t *blob_data;
+    uint32_t blob_len;
 } IrisHostAttrs;
 
 static HRESULT WINAPI HostAttrs_QI(void *raw, REFIID riid, void **ppv) {
@@ -567,27 +616,121 @@ static ULONG WINAPI HostAttrs_AddRef(void *raw) {
 static ULONG WINAPI HostAttrs_Release(void *raw) {
     IrisHostAttrs *a = (IrisHostAttrs *)raw;
     long c = __atomic_sub_fetch(&a->ref_cnt, 1, __ATOMIC_ACQ_REL);
-    if (c == 0) mft_free(a);
+    if (c == 0) {
+        mft_free(a->blob_data);
+        mft_free(a);
+    }
     return (ULONG)c;
 }
 static HRESULT WINAPI HostAttrs_GetUINT32(void *raw, REFGUID k, UINT32 *out) {
     IrisHostAttrs *a = (IrisHostAttrs *)raw;
     if (!k || !out) return E_POINTER;
-    for (uint32_t i = 0; i < a->count; i++) {
-        if (guid_eq(&a->keys[i], k)) { *out = a->vals[i]; return S_OK; }
+    for (uint32_t i = 0; i < a->u32_count; i++) {
+        if (guid_eq(&a->u32_keys[i], k)) { *out = a->u32_vals[i]; return S_OK; }
     }
     return E_FAIL;
 }
 static HRESULT WINAPI HostAttrs_SetUINT32(void *raw, REFGUID k, UINT32 v) {
     IrisHostAttrs *a = (IrisHostAttrs *)raw;
     if (!k) return E_POINTER;
-    for (uint32_t i = 0; i < a->count; i++) {
-        if (guid_eq(&a->keys[i], k)) { a->vals[i] = v; return S_OK; }
+    for (uint32_t i = 0; i < a->u32_count; i++) {
+        if (guid_eq(&a->u32_keys[i], k)) { a->u32_vals[i] = v; return S_OK; }
     }
-    if (a->count >= 8U) return E_OUTOFMEMORY;
-    a->keys[a->count] = *k;
-    a->vals[a->count] = v;
-    a->count++;
+    if (a->u32_count >= 8U) return E_OUTOFMEMORY;
+    a->u32_keys[a->u32_count] = *k;
+    a->u32_vals[a->u32_count] = v;
+    a->u32_count++;
+    return S_OK;
+}
+static HRESULT WINAPI HostAttrs_GetUINT64(void *raw, REFGUID k, UINT64 *out) {
+    IrisHostAttrs *a = (IrisHostAttrs *)raw;
+    if (!k || !out) return E_POINTER;
+    for (uint32_t i = 0; i < a->u64_count; i++) {
+        if (guid_eq(&a->u64_keys[i], k)) { *out = a->u64_vals[i]; return S_OK; }
+    }
+    return E_FAIL;
+}
+static HRESULT WINAPI HostAttrs_SetUINT64(void *raw, REFGUID k, UINT64 v) {
+    IrisHostAttrs *a = (IrisHostAttrs *)raw;
+    if (!k) return E_POINTER;
+    for (uint32_t i = 0; i < a->u64_count; i++) {
+        if (guid_eq(&a->u64_keys[i], k)) { a->u64_vals[i] = v; return S_OK; }
+    }
+    if (a->u64_count >= 4U) return E_OUTOFMEMORY;
+    a->u64_keys[a->u64_count] = *k;
+    a->u64_vals[a->u64_count] = v;
+    a->u64_count++;
+    return S_OK;
+}
+static HRESULT WINAPI HostAttrs_GetGUID(void *raw, REFGUID k, GUID *out) {
+    IrisHostAttrs *a = (IrisHostAttrs *)raw;
+    if (!k || !out) return E_POINTER;
+    for (uint32_t i = 0; i < a->guid_count; i++) {
+        if (guid_eq(&a->guid_keys[i], k)) { *out = a->guid_vals[i]; return S_OK; }
+    }
+    return E_FAIL;
+}
+static HRESULT WINAPI HostAttrs_SetGUID(void *raw, REFGUID k, REFGUID v) {
+    IrisHostAttrs *a = (IrisHostAttrs *)raw;
+    if (!k || !v) return E_POINTER;
+    for (uint32_t i = 0; i < a->guid_count; i++) {
+        if (guid_eq(&a->guid_keys[i], k)) { a->guid_vals[i] = *v; return S_OK; }
+    }
+    if (a->guid_count >= 4U) return E_OUTOFMEMORY;
+    a->guid_keys[a->guid_count] = *k;
+    a->guid_vals[a->guid_count] = *v;
+    a->guid_count++;
+    return S_OK;
+}
+static HRESULT WINAPI HostAttrs_GetBlobSize(void *raw, REFGUID k, UINT32 *out) {
+    IrisHostAttrs *a = (IrisHostAttrs *)raw;
+    if (!k || !out) return E_POINTER;
+    if (a->blob_data && a->blob_len > 0U && guid_eq(&a->blob_key, k)) {
+        *out = a->blob_len;
+        return S_OK;
+    }
+    return E_FAIL;
+}
+static HRESULT WINAPI HostAttrs_GetBlob(void *raw, REFGUID k, BYTE *buf, UINT32 cap, UINT32 *out) {
+    IrisHostAttrs *a = (IrisHostAttrs *)raw;
+    if (!k || !buf) return E_POINTER;
+    if (!a->blob_data || a->blob_len == 0U || !guid_eq(&a->blob_key, k)) return E_FAIL;
+    if (cap < a->blob_len) return E_INVALIDARG;
+    memcpy(buf, a->blob_data, a->blob_len);
+    if (out) *out = a->blob_len;
+    return S_OK;
+}
+static HRESULT WINAPI HostAttrs_SetBlob(void *raw, REFGUID k, const BYTE *buf, UINT32 len) {
+    IrisHostAttrs *a = (IrisHostAttrs *)raw;
+    if (!k || (!buf && len > 0U)) return E_POINTER;
+    mft_free(a->blob_data);
+    a->blob_data = NULL;
+    a->blob_len  = 0U;
+    if (len > 0U) {
+        a->blob_data = (uint8_t *)mft_alloc(len);
+        if (!a->blob_data) return E_OUTOFMEMORY;
+        memcpy(a->blob_data, buf, len);
+        a->blob_key = *k;
+        a->blob_len = len;
+    }
+    return S_OK;
+}
+static HRESULT WINAPI HostAttrs_CopyAllItems(void *raw, void *dst_raw) {
+    IrisHostAttrs *src = (IrisHostAttrs *)raw;
+    IMFMediaType *dst = (IMFMediaType *)dst_raw;
+    if (!dst || !dst->lpVtbl) return E_POINTER;
+    for (uint32_t i = 0; i < src->u32_count; i++) {
+        if (dst->lpVtbl->SetUINT32) (void)dst->lpVtbl->SetUINT32(dst, &src->u32_keys[i], src->u32_vals[i]);
+    }
+    for (uint32_t i = 0; i < src->u64_count; i++) {
+        if (dst->lpVtbl->SetUINT64) (void)dst->lpVtbl->SetUINT64(dst, &src->u64_keys[i], src->u64_vals[i]);
+    }
+    for (uint32_t i = 0; i < src->guid_count; i++) {
+        if (dst->lpVtbl->SetGUID) (void)dst->lpVtbl->SetGUID(dst, &src->guid_keys[i], &src->guid_vals[i]);
+    }
+    if (src->blob_data && src->blob_len > 0U && dst->lpVtbl->SetBlob) {
+        (void)dst->lpVtbl->SetBlob(dst, &src->blob_key, src->blob_data, src->blob_len);
+    }
     return S_OK;
 }
 static IMFAttributesVtbl g_HostAttrsVtbl = {
@@ -595,8 +738,23 @@ static IMFAttributesVtbl g_HostAttrsVtbl = {
     .AddRef         = HostAttrs_AddRef,
     .Release        = HostAttrs_Release,
     .GetUINT32      = HostAttrs_GetUINT32,
+    .GetUINT64      = HostAttrs_GetUINT64,
+    .GetGUID        = HostAttrs_GetGUID,
+    .GetBlobSize    = HostAttrs_GetBlobSize,
+    .GetBlob        = HostAttrs_GetBlob,
     .SetUINT32      = HostAttrs_SetUINT32,
+    .SetUINT64      = HostAttrs_SetUINT64,
+    .SetGUID        = HostAttrs_SetGUID,
+    .SetBlob        = HostAttrs_SetBlob,
+    .CopyAllItems   = HostAttrs_CopyAllItems,
 };
+static IMFMediaType *host_create_media_type(void) {
+    IrisHostAttrs *ha = (IrisHostAttrs *)mft_alloc(sizeof(IrisHostAttrs));
+    if (!ha) return NULL;
+    ha->lpVtbl  = &g_HostAttrsVtbl;
+    ha->ref_cnt = 1;
+    return (IMFMediaType *)ha;
+}
 #endif
 
 static HRESULT mft_get_or_create_attrs(IMFMediaType **slot, void **pp) {
@@ -730,24 +888,36 @@ static HRESULT mft_write_yuv_to_sample(IrisMft *s, IMFSample *sample) {
 
                     int direct_map = (desc.Usage == QCOM_D3D11_USAGE_STAGING &&
                                       (desc.CPUAccessFlags & QCOM_D3D11_CPU_ACCESS_WRITE) != 0U);
-                    QcomD3d11Texture2D *staging = NULL;
                     QcomD3d11Texture2D *map_tex = direct_map ? tex : NULL;
                     UINT32 map_sub = direct_map ? subres : 0U;
                     if (!direct_map && dev->lpVtbl->CreateTexture2D) {
-                        QCOM_D3D11_TEXTURE2D_DESC sdesc = desc;
-                        sdesc.Width              = tex_w;
-                        sdesc.Height             = tex_h;
-                        sdesc.MipLevels          = 1U;
-                        sdesc.ArraySize          = 1U;
-                        sdesc.Format             = desc.Format ? desc.Format : (is_p010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12);
-                        sdesc.SampleDesc_Count   = 1U;
-                        sdesc.SampleDesc_Quality = 0U;
-                        sdesc.Usage              = QCOM_D3D11_USAGE_STAGING;
-                        sdesc.BindFlags          = 0U;
-                        sdesc.CPUAccessFlags     = QCOM_D3D11_CPU_ACCESS_WRITE;
-                        sdesc.MiscFlags          = 0U;
-                        if (dev->lpVtbl->CreateTexture2D(dev, &sdesc, NULL, &staging) >= 0 && staging) {
-                            map_tex = staging;
+                        uint32_t want_fmt = desc.Format ? desc.Format : (is_p010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12);
+                        if (!s->staging_tex || s->staging_dev != dev ||
+                            s->staging_w != tex_w || s->staging_h != tex_h || s->staging_fmt != want_fmt) {
+                            iris_mft_release_staging(s);
+                            QCOM_D3D11_TEXTURE2D_DESC sdesc = desc;
+                            sdesc.Width              = tex_w;
+                            sdesc.Height             = tex_h;
+                            sdesc.MipLevels          = 1U;
+                            sdesc.ArraySize          = 1U;
+                            sdesc.Format             = want_fmt;
+                            sdesc.SampleDesc_Count   = 1U;
+                            sdesc.SampleDesc_Quality = 0U;
+                            sdesc.Usage              = QCOM_D3D11_USAGE_STAGING;
+                            sdesc.BindFlags          = 0U;
+                            sdesc.CPUAccessFlags     = QCOM_D3D11_CPU_ACCESS_WRITE;
+                            sdesc.MiscFlags          = 0U;
+                            QcomD3d11Texture2D *created = NULL;
+                            if (dev->lpVtbl->CreateTexture2D(dev, &sdesc, NULL, &created) >= 0 && created) {
+                                s->staging_tex = created;
+                                s->staging_dev = dev;
+                                s->staging_w   = tex_w;
+                                s->staging_h   = tex_h;
+                                s->staging_fmt = want_fmt;
+                            }
+                        }
+                        if (s->staging_tex) {
+                            map_tex = s->staging_tex;
                         }
                     }
 
@@ -761,7 +931,7 @@ static HRESULT mft_write_yuv_to_sample(IrisMft *s, IMFSample *sample) {
                                                   copy_row, copy_h);
                             ctx->lpVtbl->Unmap(ctx, map_tex, map_sub);
                             if (!direct_map && ctx->lpVtbl->CopySubresourceRegion) {
-                                ctx->lpVtbl->CopySubresourceRegion(ctx, tex, subres, 0U, 0U, 0U, staging, 0U, NULL);
+                                ctx->lpVtbl->CopySubresourceRegion(ctx, tex, subres, 0U, 0U, 0U, s->staging_tex, 0U, NULL);
                             }
                             hr = S_OK;
                         } else if (hr >= 0) {
@@ -774,7 +944,6 @@ static HRESULT mft_write_yuv_to_sample(IrisMft *s, IMFSample *sample) {
                                                        (UINT32)((size_t)src_stride * (size_t)src_scanline * 3U / 2U));
                         hr = S_OK;
                     }
-                    if (staging) staging->lpVtbl->Release(staging);
                 }
                 if (ctx) ctx->lpVtbl->Release(ctx);
                 if (dev) dev->lpVtbl->Release(dev);
@@ -827,9 +996,13 @@ static ULONG WINAPI Mft_Release(IrisMft *self) {
     long c = __atomic_sub_fetch(&self->ref_cnt, 1, __ATOMIC_ACQ_REL);
     if (c == 0) {
         iris_mft_close_session(self);
+        iris_mft_release_staging(self);
         mft_dev_close(self->h_dev);
+        if (self->in_mt && self->in_mt->lpVtbl && self->in_mt->lpVtbl->Release)
+            self->in_mt->lpVtbl->Release(self->in_mt);
         if (self->dxgi_mgr) self->dxgi_mgr->lpVtbl->Release(self->dxgi_mgr);
         if (self->attrs) self->attrs->lpVtbl->Release(self->attrs);
+        mft_free(self->extradata);
         mft_free(self->io_buf);
         mft_free(self->out_pix);
         mft_free(self);
@@ -898,31 +1071,45 @@ static HRESULT WINAPI Mft_GetOutputAvailableType(IrisMft *s, DWORD id, DWORD idx
     if (!pp) return E_POINTER;
     if (!s->in_type_set) return MF_E_TRANSFORM_TYPE_NOT_SET;
     if (idx >= 2U) return MF_E_NO_MORE_TYPES;
+    int offer_p010 = s->out_is_p010 ? (idx == 0U) : (idx == 1U);
 #ifdef WIN_IRIS_MFT_HOST_TEST
-    *pp = NULL; return S_OK;
+    IMFMediaType *mt = host_create_media_type();
+    if (!mt) return E_OUTOFMEMORY;
 #else
     PFN_MFCreateMediaType pCreate = dyn_MFCreateMediaType();
     if (!pCreate) return E_FAIL;
     IMFMediaType *mt = NULL;
     HRESULT hr = pCreate((void **)&mt);
     if (hr < 0 || !mt) return hr;
+#endif
     mt->lpVtbl->SetGUID(mt, &MF_MT_MAJOR_TYPE_g, &MFMediaType_Video_g);
-    mt->lpVtbl->SetGUID(mt, &MF_MT_SUBTYPE_g, idx == 0U ? &MFVideoFormat_NV12_g : &MFVideoFormat_P010_g);
+    mt->lpVtbl->SetGUID(mt, &MF_MT_SUBTYPE_g, offer_p010 ? &MFVideoFormat_P010_g : &MFVideoFormat_NV12_g);
     uint64_t fs = ((uint64_t)(s->width ? s->width : 1280U) << 32) | (uint64_t)(s->height ? s->height : 720U);
     mt->lpVtbl->SetUINT64(mt, &MF_MT_FRAME_SIZE_g, fs);
     uint32_t w = s->width ? s->width : 1280U;
-    uint32_t stride = (idx == 1U)
+    uint32_t stride = offer_p010
                       ? ((s->out_is_p010 && s->out_stride) ? s->out_stride : ((w * 2U + 255U) & ~255U))
                       : ((!s->out_is_p010 && s->out_stride) ? s->out_stride : ((w + 127U) & ~127U));
     mt->lpVtbl->SetUINT32(mt, &MF_MT_DEFAULT_STRIDE_g, stride);
     *pp = mt;
     return S_OK;
-#endif
 }
 
 static HRESULT WINAPI Mft_SetInputType(IrisMft *s, DWORD id, IMFMediaType *mt, DWORD flags) {
     if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
-    if (!mt) { s->in_type_set = 0; iris_mft_close_session(s); return S_OK; }
+    if (!mt) {
+        s->in_type_set = 0;
+        if (s->in_mt && s->in_mt->lpVtbl && s->in_mt->lpVtbl->Release)
+            s->in_mt->lpVtbl->Release(s->in_mt);
+        s->in_mt = NULL;
+        mft_free(s->extradata);
+        s->extradata     = NULL;
+        s->extradata_len = 0U;
+        s->extradata_sent = 0;
+        iris_mft_release_staging(s);
+        iris_mft_close_session(s);
+        return S_OK;
+    }
     GUID maj, sub;
     if (mt->lpVtbl->GetGUID(mt, &MF_MT_MAJOR_TYPE_g, &maj) < 0 || !guid_eq(&maj, &MFMediaType_Video_g))
         return MF_E_INVALIDMEDIATYPE;
@@ -931,16 +1118,53 @@ static HRESULT WINAPI Mft_SetInputType(IrisMft *s, DWORD id, IMFMediaType *mt, D
         return MF_E_INVALIDMEDIATYPE;
     uint64_t fsz = 0;
     uint32_t w = 1280U, h = 720U;
-    if (mt->lpVtbl->GetUINT64(mt, &MF_MT_FRAME_SIZE_g, &fsz) >= 0 && fsz != 0ULL) {
+    if (mt->lpVtbl->GetUINT64 && mt->lpVtbl->GetUINT64(mt, &MF_MT_FRAME_SIZE_g, &fsz) >= 0 && fsz != 0ULL) {
         w = (uint32_t)(fsz >> 32);
         h = (uint32_t)(fsz & 0xFFFFFFFFU);
     }
     if (w < 64U || h < 64U || w > 4096U || h > 2304U) return MF_E_INVALIDMEDIATYPE;
     if (flags & 1U /* MFT_SET_TYPE_TEST_ONLY */) return S_OK;
+
     iris_mft_close_session(s);
-    s->codec = codec;
-    s->width = w;
-    s->height = h;
+    iris_mft_release_staging(s);
+    if (s->in_mt && s->in_mt->lpVtbl && s->in_mt->lpVtbl->Release)
+        s->in_mt->lpVtbl->Release(s->in_mt);
+    s->in_mt = mt;
+    if (mt->lpVtbl->AddRef) mt->lpVtbl->AddRef(mt);
+
+    /* Extract out-of-band AVCC/HVCC/Annex-B sequence header from MF_MT_MPEG_SEQUENCE_HEADER */
+    mft_free(s->extradata);
+    s->extradata      = NULL;
+    s->extradata_len  = 0U;
+    s->extradata_sent = 0;
+    if (codec < 2U && mt->lpVtbl->GetBlobSize && mt->lpVtbl->GetBlob) {
+        UINT32 blob_sz = 0U;
+        if (mt->lpVtbl->GetBlobSize(mt, &MF_MT_MPEG_SEQUENCE_HEADER_g, &blob_sz) >= 0 &&
+            blob_sz > 0U && blob_sz <= 65536U) {
+            uint8_t *raw = (uint8_t *)mft_alloc(blob_sz);
+            if (raw) {
+                UINT32 got = 0U;
+                if (mt->lpVtbl->GetBlob(mt, &MF_MT_MPEG_SEQUENCE_HEADER_g, raw, blob_sz, &got) >= 0 && got > 0U) {
+                    size_t cap = (size_t)got * 2U + 256U;
+                    uint8_t *annexb = (uint8_t *)mft_alloc(cap);
+                    if (annexb) {
+                        size_t n = iris_extract_extradata_annexb(codec, raw, got, annexb, cap);
+                        if (n > 0U) {
+                            s->extradata     = annexb;
+                            s->extradata_len = n;
+                        } else {
+                            mft_free(annexb);
+                        }
+                    }
+                }
+                mft_free(raw);
+            }
+        }
+    }
+
+    s->codec      = codec;
+    s->width      = w;
+    s->height     = h;
     s->out_stride = (w + 127U) & ~127U;
     s->out_height = (h + 31U) & ~31U;
     s->in_type_set = 1;
@@ -950,7 +1174,13 @@ static HRESULT WINAPI Mft_SetInputType(IrisMft *s, DWORD id, IMFMediaType *mt, D
 static HRESULT WINAPI Mft_SetOutputType(IrisMft *s, DWORD id, IMFMediaType *mt, DWORD flags) {
     if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
     if (!s->in_type_set) return MF_E_TRANSFORM_TYPE_NOT_SET;
-    if (!mt) { s->out_type_set = 0; s->out_is_p010 = 0; return S_OK; }
+    if (!mt) {
+        s->out_type_set   = 0;
+        s->out_is_p010    = 0;
+        s->format_changed = 0;
+        iris_mft_release_staging(s);
+        return S_OK;
+    }
     GUID maj, sub;
     if (mt->lpVtbl->GetGUID(mt, &MF_MT_MAJOR_TYPE_g, &maj) < 0 || !guid_eq(&maj, &MFMediaType_Video_g))
         return MF_E_INVALIDMEDIATYPE;
@@ -961,29 +1191,65 @@ static HRESULT WINAPI Mft_SetOutputType(IrisMft *s, DWORD id, IMFMediaType *mt, 
     else if (guid_eq(&sub, &MFVideoFormat_P010_g)) is_p010 = 1;
     else return MF_E_INVALIDMEDIATYPE;
     if (flags & 1U) return S_OK;
-    s->out_is_p010 = is_p010;
-    s->out_stride  = is_p010 ? ((s->width * 2U + 255U) & ~255U) : ((s->width + 127U) & ~127U);
-    s->out_type_set = 1;
+    iris_mft_release_staging(s);
+    s->out_is_p010     = is_p010;
+    s->out_stride      = is_p010 ? ((s->width * 2U + 255U) & ~255U) : ((s->width + 127U) & ~127U);
+    s->out_height      = (s->height + 31U) & ~31U;
+    s->negotiated_w    = s->width;
+    s->negotiated_h    = s->height;
+    s->negotiated_p010 = is_p010;
+    s->format_changed  = 0;
+    s->out_type_set    = 1;
     return S_OK;
 }
 
 static HRESULT WINAPI Mft_GetInputCurrentType(IrisMft *s, DWORD id, IMFMediaType **pp) {
+    if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
+    if (!pp) return E_POINTER;
     if (!s->in_type_set) return MF_E_TRANSFORM_TYPE_NOT_SET;
-    return Mft_GetInputAvailableType(s, id, s->codec, pp);
+#ifdef WIN_IRIS_MFT_HOST_TEST
+    IMFMediaType *clone = host_create_media_type();
+    if (!clone) return E_OUTOFMEMORY;
+#else
+    PFN_MFCreateMediaType pCreate = dyn_MFCreateMediaType();
+    if (!pCreate) return E_FAIL;
+    IMFMediaType *clone = NULL;
+    HRESULT hr = pCreate((void **)&clone);
+    if (hr < 0 || !clone) return hr < 0 ? hr : E_FAIL;
+#endif
+    if (s->in_mt && s->in_mt->lpVtbl && s->in_mt->lpVtbl->CopyAllItems) {
+        HRESULT chr = s->in_mt->lpVtbl->CopyAllItems(s->in_mt, clone);
+        if (chr < 0) {
+            clone->lpVtbl->Release(clone);
+            return chr;
+        }
+    } else {
+        static const GUID *kSubs[4] = { &MFVideoFormat_H264_g, &MFVideoFormat_HEVC_g, &MFVideoFormat_VP90_g, &MFVideoFormat_AV1_g };
+        uint32_t c = (s->codec < 4U) ? s->codec : 0U;
+        clone->lpVtbl->SetGUID(clone, &MF_MT_MAJOR_TYPE_g, &MFMediaType_Video_g);
+        clone->lpVtbl->SetGUID(clone, &MF_MT_SUBTYPE_g, kSubs[c]);
+        clone->lpVtbl->SetUINT64(clone, &MF_MT_FRAME_SIZE_g,
+                                 ((uint64_t)(s->width ? s->width : 1280U) << 32) | (uint64_t)(s->height ? s->height : 720U));
+        if (s->extradata && s->extradata_len > 0U && clone->lpVtbl->SetBlob) {
+            (void)clone->lpVtbl->SetBlob(clone, &MF_MT_MPEG_SEQUENCE_HEADER_g, s->extradata, (UINT32)s->extradata_len);
+        }
+    }
+    *pp = clone;
+    return S_OK;
 }
 static HRESULT WINAPI Mft_GetOutputCurrentType(IrisMft *s, DWORD id, IMFMediaType **pp) {
     if (!s->out_type_set) return MF_E_TRANSFORM_TYPE_NOT_SET;
-    return Mft_GetOutputAvailableType(s, id, s->out_is_p010 ? 1U : 0U, pp);
+    return Mft_GetOutputAvailableType(s, id, 0U, pp);
 }
 static HRESULT WINAPI Mft_GetInputStatus(IrisMft *s, DWORD id, DWORD *fl) {
     if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
     if (!fl) return E_POINTER;
-    *fl = s->have_frame ? 0U : 1U /* MFT_INPUT_STATUS_ACCEPT_DATA */;
+    *fl = (s->have_frame || s->format_changed) ? 0U : 1U /* MFT_INPUT_STATUS_ACCEPT_DATA */;
     return S_OK;
 }
 static HRESULT WINAPI Mft_GetOutputStatus(IrisMft *s, DWORD *fl) {
     if (!fl) return E_POINTER;
-    *fl = s->have_frame ? 1U /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0U;
+    *fl = (s->have_frame || s->format_changed || s->draining) ? 1U /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0U;
     return S_OK;
 }
 static HRESULT WINAPI Mft_SetOutputBounds(IrisMft *s, LONGLONG a, LONGLONG b) { (void)s;(void)a;(void)b; return E_NOTIMPL; }
@@ -991,10 +1257,14 @@ static HRESULT WINAPI Mft_ProcessEvent(IrisMft *s, DWORD i, void *e) { (void)s;(
 
 static HRESULT WINAPI Mft_ProcessMessage(IrisMft *s, DWORD msg, uintptr_t param) {
     if (msg == QCOM_MFT_MESSAGE_SET_D3D_MANAGER) {
+        iris_mft_release_staging(s);
         return mft_set_d3d_manager(&s->dxgi_mgr, param);
     }
     if (msg == 0U /* MFT_MESSAGE_COMMAND_FLUSH */) {
-        s->have_frame = 0;
+        s->have_frame     = 0;
+        s->draining       = 0;
+        s->format_changed = 0;
+        s->extradata_sent = 0;
         if (s->session_handle) {
             WIN_IRIS_CLOSE_REQ req = { s->session_handle, 0U };
             DWORD ret = 0;
@@ -1005,9 +1275,76 @@ static HRESULT WINAPI Mft_ProcessMessage(IrisMft *s, DWORD msg, uintptr_t param)
             WIN_IRIS_CLOSE_REQ req = { s->session_handle, 1U };
             DWORD ret = 0;
             (void)mft_dev_ioctl(s->h_dev, IOCTL_IRIS_FLUSH_DRAIN, &req, sizeof(req), NULL, 0, &ret);
+            s->draining = 1;
         }
     } else if (msg == 0x10000001U /* MFT_MESSAGE_NOTIFY_END_OF_STREAM */) {
+        iris_mft_release_staging(s);
         iris_mft_close_session(s);
+    } else if (msg == 0x10000000U /* BEGIN_STREAMING */ || msg == 0x10000003U /* START_OF_STREAM */) {
+        s->draining = 0;
+    }
+    return S_OK;
+}
+
+static HRESULT iris_mft_ensure_io_buf(IrisMft *s, size_t need) {
+    const size_t kMinIoCap = 512U * 1024U;
+    if (need < kMinIoCap) need = kMinIoCap;
+    if (need > s->io_cap) {
+        mft_free(s->io_buf);
+        s->io_buf = (uint8_t *)mft_alloc(need);
+        s->io_cap = s->io_buf ? need : 0U;
+    }
+    return s->io_buf ? S_OK : E_OUTOFMEMORY;
+}
+
+static HRESULT iris_mft_consume_decode_resp(IrisMft *s, const WIN_IRIS_DECODE_RESP *resp, DWORD ret_bytes) {
+    if (resp->status < 0) return E_FAIL;
+    /* Handle upscaled mid-stream DRC where KMD kept the frame in FIFO because s->io_cap was too small */
+    if (resp->status == IRIS_DECODE_STATUS_OK && resp->out_bytes == 0U &&
+        resp->out_width > 0U && resp->out_height > 0U && s->session_handle) {
+        size_t need = (size_t)resp->out_width * (size_t)resp->out_height * 3U / 2U +
+                      4096U + sizeof(WIN_IRIS_DECODE_RESP);
+        if (need > s->io_cap) {
+            HRESULT hr = iris_mft_ensure_io_buf(s, need);
+            if (hr < 0) return hr;
+            WIN_IRIS_DECODE_REQ *pull = (WIN_IRIS_DECODE_REQ *)s->io_buf;
+            memset(pull, 0, sizeof(*pull));
+            pull->session_handle = s->session_handle;
+            DWORD pull_ret = 0;
+            BOOL ok = mft_dev_ioctl(s->h_dev, IOCTL_IRIS_DECODE_FRAME,
+                                    s->io_buf, (DWORD)sizeof(WIN_IRIS_DECODE_REQ),
+                                    s->io_buf, (DWORD)s->io_cap, &pull_ret);
+            if (!ok || pull_ret < sizeof(WIN_IRIS_DECODE_RESP)) return E_FAIL;
+            resp = (const WIN_IRIS_DECODE_RESP *)s->io_buf;
+            ret_bytes = pull_ret;
+            if (resp->status < 0) return E_FAIL;
+        }
+    }
+    if (resp->status == 0 && resp->out_bytes > 0U &&
+        ret_bytes >= sizeof(WIN_IRIS_DECODE_RESP) + resp->out_bytes) {
+        if (resp->out_bytes > s->out_pix_cap) {
+            mft_free(s->out_pix);
+            s->out_pix = (uint8_t *)mft_alloc(resp->out_bytes);
+            s->out_pix_cap = s->out_pix ? resp->out_bytes : 0U;
+        }
+        if (!s->out_pix) return E_OUTOFMEMORY;
+        memcpy(s->out_pix, (const uint8_t *)resp + sizeof(WIN_IRIS_DECODE_RESP), resp->out_bytes);
+        s->out_pix_len = resp->out_bytes;
+
+        uint32_t new_w    = resp->crop_width  ? resp->crop_width  : s->width;
+        uint32_t new_h    = resp->crop_height ? resp->crop_height : s->height;
+        int      new_p010 = (resp->bit_depth >= 10U) ? 1 : 0;
+        if (new_w != s->negotiated_w || new_h != s->negotiated_h || new_p010 != s->negotiated_p010) {
+            s->width          = new_w;
+            s->height         = new_h;
+            s->out_is_p010    = new_p010;
+            s->format_changed = 1;
+        }
+        s->out_stride     = resp->out_width  ? resp->out_width
+                                             : (new_p010 ? ((new_w * 2U + 255U) & ~255U) : ((new_w + 127U) & ~127U));
+        s->out_height     = resp->out_height ? resp->out_height : ((new_h + 31U) & ~31U);
+        s->frame_ts_100ns = (int64_t)(resp->timestamp_us * 10ULL);
+        s->have_frame     = 1;
     }
     return S_OK;
 }
@@ -1017,7 +1354,7 @@ static HRESULT WINAPI Mft_ProcessInput(IrisMft *s, DWORD id, IMFSample *sample, 
     if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
     if (!sample) return E_POINTER;
     if (!s->in_type_set || !s->out_type_set) return MF_E_TRANSFORM_TYPE_NOT_SET;
-    if (s->have_frame) return MF_E_NOTACCEPTING;
+    if (s->have_frame || s->format_changed) return MF_E_NOTACCEPTING;
     if (!iris_mft_ensure_session(s)) return E_FAIL;
 
     IMFMediaBuffer *buf = NULL;
@@ -1031,63 +1368,92 @@ static HRESULT WINAPI Mft_ProcessInput(IrisMft *s, DWORD id, IMFSample *sample, 
     LONGLONG ts = 0;
     (void)sample->lpVtbl->GetSampleTime(sample, &ts);
 
-    size_t req_cap = sizeof(WIN_IRIS_DECODE_REQ) + (size_t)cur_l + 64U;
+    size_t extra_n = (s->extradata && s->extradata_len > 0U && !s->extradata_sent) ? s->extradata_len : 0U;
+    size_t req_cap = sizeof(WIN_IRIS_DECODE_REQ) + extra_n + (size_t)cur_l + 64U;
     uint32_t p010_stride = ((s->width ? s->width : 1280U) * 2U + 255U) & ~255U;
     uint32_t est_stride = (s->out_stride > p010_stride) ? s->out_stride : p010_stride;
     size_t out_est = (size_t)est_stride * (size_t)s->out_height * 3U / 2U + 4096U + sizeof(WIN_IRIS_DECODE_RESP);
     size_t need = (req_cap > out_est) ? req_cap : out_est;
-    if (need > s->io_cap) {
-        mft_free(s->io_buf);
-        s->io_buf = (uint8_t *)mft_alloc(need);
-        s->io_cap = s->io_buf ? need : 0U;
-    }
-    if (!s->io_buf) { buf->lpVtbl->Unlock(buf); buf->lpVtbl->Release(buf); return E_OUTOFMEMORY; }
+    if (iris_mft_ensure_io_buf(s, need) < 0) { buf->lpVtbl->Unlock(buf); buf->lpVtbl->Release(buf); return E_OUTOFMEMORY; }
 
-    size_t norm_len = iris_normalize_bitstream(s->codec, src, cur_l,
-                                               s->io_buf + sizeof(WIN_IRIS_DECODE_REQ),
-                                               s->io_cap - sizeof(WIN_IRIS_DECODE_REQ));
+    uint8_t *bs_dst = s->io_buf + sizeof(WIN_IRIS_DECODE_REQ);
+    size_t bs_cap   = s->io_cap - sizeof(WIN_IRIS_DECODE_REQ);
+    if (extra_n > 0U) {
+        memcpy(bs_dst, s->extradata, extra_n);
+    }
+    size_t norm_len = iris_normalize_bitstream(s->codec, src, cur_l, bs_dst + extra_n, bs_cap - extra_n);
     buf->lpVtbl->Unlock(buf);
     buf->lpVtbl->Release(buf);
     if (norm_len == 0U) return E_INVALIDARG;
+    size_t total_bs = extra_n + norm_len;
+    if (extra_n > 0U) s->extradata_sent = 1;
 
     WIN_IRIS_DECODE_REQ *req = (WIN_IRIS_DECODE_REQ *)s->io_buf;
     req->session_handle = s->session_handle;
     req->flags          = 0U;
     req->timestamp_us   = (ts > 0) ? ((uint64_t)ts / 10ULL) : 0ULL;
-    req->in_bytes       = (uint32_t)norm_len;
+    req->in_bytes       = (uint32_t)total_bs;
     req->reserved       = 0U;
 
     DWORD ret_bytes = 0;
     BOOL ok = mft_dev_ioctl(s->h_dev, IOCTL_IRIS_DECODE_FRAME,
-                            s->io_buf, (DWORD)(sizeof(WIN_IRIS_DECODE_REQ) + norm_len),
+                            s->io_buf, (DWORD)(sizeof(WIN_IRIS_DECODE_REQ) + total_bs),
                             s->io_buf, (DWORD)s->io_cap, &ret_bytes);
     if (!ok || ret_bytes < sizeof(WIN_IRIS_DECODE_RESP)) return E_FAIL;
 
-    WIN_IRIS_DECODE_RESP *resp = (WIN_IRIS_DECODE_RESP *)s->io_buf;
-    if (resp->status < 0) return E_FAIL;
-    if (resp->status == 0 && resp->out_bytes > 0U &&
-        ret_bytes >= sizeof(WIN_IRIS_DECODE_RESP) + resp->out_bytes) {
-        if (resp->out_bytes > s->out_pix_cap) {
-            mft_free(s->out_pix);
-            s->out_pix = (uint8_t *)mft_alloc(resp->out_bytes);
-            s->out_pix_cap = s->out_pix ? resp->out_bytes : 0U;
-        }
-        if (!s->out_pix) return E_OUTOFMEMORY;
-        memcpy(s->out_pix, s->io_buf + sizeof(WIN_IRIS_DECODE_RESP), resp->out_bytes);
-        s->out_pix_len   = resp->out_bytes;
-        s->out_stride    = resp->out_width ? resp->out_width : s->out_stride;
-        s->out_height    = resp->out_height ? resp->out_height : s->out_height;
-        if (resp->bit_depth >= 10U) s->out_is_p010 = 1;
-        s->frame_ts_100ns = (int64_t)(resp->timestamp_us * 10ULL);
-        s->have_frame    = 1;
-    }
-    return S_OK;
+    s->draining = 0;
+    return iris_mft_consume_decode_resp(s, (const WIN_IRIS_DECODE_RESP *)s->io_buf, ret_bytes);
 }
 
 static HRESULT WINAPI Mft_ProcessOutput(IrisMft *s, DWORD flags, DWORD cnt, MFT_OUTPUT_DATA_BUFFER *out, DWORD *status) {
     (void)flags;
     if (!out || !status || cnt < 1U) return E_INVALIDARG;
     *status = 0U;
+    out[0].dwStatus = 0U;
+
+    if (s->format_changed) {
+        s->format_changed = 0;
+        s->out_type_set   = 0;
+        out[0].dwStatus   = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
+        return MF_E_TRANSFORM_STREAM_CHANGE;
+    }
+
+    /* During DRAIN, pull remaining FIFO frames from KMD with in_bytes == 0 */
+    if (!s->have_frame && s->draining && s->session_handle) {
+        uint32_t p010_stride = ((s->width ? s->width : 1280U) * 2U + 255U) & ~255U;
+        uint32_t est_stride  = (s->out_stride > p010_stride) ? s->out_stride : p010_stride;
+        size_t need = (size_t)est_stride * (size_t)(s->out_height ? s->out_height : 736U) * 3U / 2U +
+                      4096U + sizeof(WIN_IRIS_DECODE_RESP);
+        if (iris_mft_ensure_io_buf(s, need) < 0) return E_OUTOFMEMORY;
+
+        WIN_IRIS_DECODE_REQ *req = (WIN_IRIS_DECODE_REQ *)s->io_buf;
+        memset(req, 0, sizeof(*req));
+        req->session_handle = s->session_handle;
+        DWORD ret_bytes = 0;
+        BOOL ok = mft_dev_ioctl(s->h_dev, IOCTL_IRIS_DECODE_FRAME,
+                                s->io_buf, (DWORD)sizeof(WIN_IRIS_DECODE_REQ),
+                                s->io_buf, (DWORD)s->io_cap, &ret_bytes);
+        if (!ok || ret_bytes < sizeof(WIN_IRIS_DECODE_RESP)) {
+            s->draining = 0;
+            return E_FAIL;
+        }
+        HRESULT chr = iris_mft_consume_decode_resp(s, (const WIN_IRIS_DECODE_RESP *)s->io_buf, ret_bytes);
+        if (chr < 0) {
+            s->draining = 0;
+            return chr;
+        }
+        if (s->format_changed) {
+            s->format_changed = 0;
+            s->out_type_set   = 0;
+            out[0].dwStatus   = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
+            return MF_E_TRANSFORM_STREAM_CHANGE;
+        }
+        if (!s->have_frame) {
+            s->draining = 0;
+            return MF_E_TRANSFORM_NEED_MORE_INPUT;
+        }
+    }
+
     if (!s->have_frame) return MF_E_TRANSFORM_NEED_MORE_INPUT;
     if (!out[0].pSample) return E_INVALIDARG;
 

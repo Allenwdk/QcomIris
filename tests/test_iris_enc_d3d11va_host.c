@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "QcomIrisSession.h"
+#include "iris_out_fifo.h"
 #include "../mft/WinQcomIrisMft.c"
 
 /* ============================================================================
@@ -42,6 +43,8 @@ static unsigned g_alloc_cnt = 0, g_rel_cnt = 0;
 static uint64_t g_next_iova = 0x40000000ULL;
 static struct qcom_iris_frame g_enc_in_done[16], g_enc_out_done[16];
 static unsigned g_enc_in_cnt = 0, g_enc_out_cnt = 0;
+static struct qcom_iris_stream_info g_last_sc;
+static unsigned g_sc_cnt = 0;
 
 static void deliver_resp(struct qcom_iris_session *s, uint32_t type, uint32_t port, uint32_t flags) {
     uint8_t msg[256];
@@ -114,7 +117,9 @@ static void rec_out_done(void *c, struct qcom_iris_session *s, const struct qcom
     (void)c; (void)s; g_enc_out_done[g_enc_out_cnt++] = *f;
 }
 static void rec_sc(void *c, struct qcom_iris_session *s, const struct qcom_iris_stream_info *i) {
-    (void)c; (void)s; (void)i;
+    (void)c; (void)s;
+    g_last_sc = *i;
+    g_sc_cnt++;
 }
 static void rec_fail(void *c, struct qcom_iris_session *s, uint32_t e) {
     (void)c; (void)s; printf("UNEXPECTED HFI FAIL: %#x\n", e); assert(0);
@@ -1219,13 +1224,232 @@ static void test_encoder_mft_p010_and_d3d11_interop(void) {
     printf("encoder_p010_d3d11: P010 HEVC Main10, MF_SA_D3D11_AWARE, SET_D3D_MANAGER, IMFDXGIBuffer & IMF2DBuffer: ok\n");
 }
 
+static void deliver_settings_change(struct qcom_iris_session *s, uint32_t w, uint32_t h,
+                                    bool p010, uint32_t min_out, uint32_t film_grain, uint32_t super_block) {
+    uint8_t msg[1024];
+    struct qcom_iris_hfi_writer wr;
+    uint32_t res = (w << 16) | h;
+    uint32_t crop[2] = { 0U, (w << 16) | h };
+    uint32_t bd = p010 ? ((10U << 16) | 10U) : ((8U << 16) | 8U);
+    qcom_iris_hfi_begin(&wr, msg, sizeof(msg), s->session_id, 10U);
+    qcom_iris_hfi_add(&wr, HFI_PROP_BITSTREAM_RESOLUTION, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_32_PACKED, HFI_PORT_BITSTREAM, 0U, &res, 4U);
+    qcom_iris_hfi_add(&wr, HFI_PROP_CROP_OFFSETS, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_64_PACKED, HFI_PORT_BITSTREAM, 0U, crop, 8U);
+    qcom_iris_hfi_add(&wr, HFI_PROP_LUMA_CHROMA_BIT_DEPTH, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 0U, &bd, 4U);
+    qcom_iris_hfi_add(&wr, HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 0U, &min_out, 4U);
+    if (s->codec == QcomIrisCodecAv1) {
+        qcom_iris_hfi_add(&wr, HFI_PROP_AV1_FILM_GRAIN_PRESENT, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 0U, &film_grain, 4U);
+        qcom_iris_hfi_add(&wr, HFI_PROP_AV1_SUPER_BLOCK_ENABLED, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 0U, &super_block, 4U);
+    }
+    qcom_iris_hfi_add(&wr, HFI_CMD_SETTINGS_CHANGE, HFI_FW_FLAGS_SUCCESS, HFI_PAYLOAD_NONE, HFI_PORT_BITSTREAM, 0U, NULL, 0U);
+    assert(qcom_iris_hfi_valid(msg, qcom_iris_hfi_size(&wr)));
+    qcom_iris_session_handle(s, msg);
+}
+
+static void test_v24_p010_av1_drc_align_and_fifo(void) {
+    struct qcom_iris_session s;
+    uint32_t hdr_id = 100U, pkt_id = 100U;
+
+    /* 1. P2.2: codec_align() -> H.264 = 16, HEVC = 32, VP9 = 32, AV1 = 32 */
+    g_sent_cnt = 0; g_alloc_cnt = 0; g_rel_cnt = 0;
+    qcom_iris_session_init(&s, &g_rec_ops, &hdr_id, &pkt_id, 50U, false, QcomIrisCodecH264, 4U);
+    assert(qcom_iris_decoder_set_format(&s, 1280U, 720U) == 0);
+    assert(s.src_width == 1280U && s.src_height == 720U);
+
+    qcom_iris_session_init(&s, &g_rec_ops, &hdr_id, &pkt_id, 51U, false, QcomIrisCodecVp9, 4U);
+    assert(qcom_iris_decoder_set_format(&s, 1280U, 720U) == 0);
+    assert(s.src_width == 1280U && s.src_height == 736U);
+
+    qcom_iris_session_init(&s, &g_rec_ops, &hdr_id, &pkt_id, 52U, false, QcomIrisCodecAv1, 4U);
+    assert(qcom_iris_decoder_set_format(&s, 1280U, 720U) == 0);
+    assert(s.src_width == 1280U && s.src_height == 736U);
+
+    /* 2. P0.4: 10-bit P010 byte stride (dst_stride) vs pixel width (dst_width) */
+    g_sent_cnt = 0; g_alloc_cnt = 0; g_rel_cnt = 0; g_sc_cnt = 0;
+    qcom_iris_session_init(&s, &g_rec_ops, &hdr_id, &pkt_id, 53U, false, QcomIrisCodecHevc, 4U);
+    assert(qcom_iris_decoder_set_format(&s, 320U, 180U) == 0);
+    assert(s.dst_width == 384U && s.dst_stride == 384U && s.dst_height == 192U);
+    assert(qcom_iris_decoder_set_format(&s, 1920U, 1080U) == 0);
+    assert(s.dst_width == 1920U && s.dst_stride == 1920U && s.dst_height == 1088U);
+    assert(qcom_iris_session_open(&s) == 0);
+    assert(qcom_iris_decoder_start_input(&s) == 0);
+    deliver_settings_change(&s, 3840U, 2160U, true, 6U, 0U, 0U);
+    assert(g_sc_cnt == 1U);
+    assert((g_last_sc.bit_depth & 0xFFFFU) == 10U);
+    assert(g_last_sc.output_width == 3840U);   /* pixel-aligned */
+    assert(g_last_sc.output_stride == 7680U);  /* byte stride: ALIGN_UP(3840*2, 256) */
+    assert(g_last_sc.output_height == 2176U);
+    unsigned b_p010 = g_sent_cnt;
+    assert(qcom_iris_decoder_start_output(&s, g_last_sc.output_width, g_last_sc.output_height) == 0);
+    int p_cf = find_pkt(b_p010, HFI_PROP_COLOR_FORMAT, HFI_PORT_RAW);
+    assert(p_cf >= 0 && g_sent[p_cf].payload0 == HFI_COLOR_FMT_P010);
+    int p_str = find_pkt(b_p010, HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PORT_RAW);
+    assert(p_str >= 0 && g_sent[p_str].payload_info == HFI_PAYLOAD_64_PACKED &&
+           g_sent[p_str].payload0 == ((7680U << 16) | 2176U) &&
+           g_sent[p_str].payload1 == ((7680U << 16) | 1088U));
+    assert(qcom_iris_session_stop(&s, true) == 0);
+    assert(qcom_iris_session_stop(&s, false) == 0);
+    assert(qcom_iris_session_close(&s) == 0 && g_alloc_cnt == g_rel_cnt);
+
+    /* 3. P0.3: AV1 Hardware Decode (HFI_CODEC_DECODE_AV1, Partial Data, dec_in_av1, UBWC stride, buffers) */
+    struct qcom_iris_buffer_query av1q;
+    memset(&av1q, 0, sizeof(av1q));
+    av1q.codec = QcomIrisCodecAv1;
+    av1q.src_width = 1920U; av1q.src_height = 1088U;
+    av1q.dst_width = 1920U; av1q.dst_height = 1088U;
+    av1q.crop_width = 1920U; av1q.crop_height = 1080U;
+    av1q.fw_min_count = 9U; av1q.output_min_count = 11U;
+    av1q.num_vpp_pipe = 4U; av1q.ten_bit = true; av1q.max_mbpf = 138240U;
+    assert(qcom_iris_buffer_size(&av1q, QcomIrisBufPartial) > 0U);
+    assert(qcom_iris_buffer_count(&av1q, QcomIrisBufPartial) >= 1U);
+    assert(qcom_iris_buffer_size(&av1q, QcomIrisBufDpb) > 0U);
+    assert(qcom_iris_buffer_count(&av1q, QcomIrisBufDpb) == 11U);
+    assert(qcom_iris_buffer_size(&av1q, QcomIrisBufInput) > 0U);
+    assert(qcom_iris_buffer_size(&av1q, QcomIrisBufOutput) >= 3840U * 1088U * 3U / 2U);
+
+    g_sent_cnt = 0; g_alloc_cnt = 0; g_rel_cnt = 0; g_sc_cnt = 0;
+    qcom_iris_session_init(&s, &g_rec_ops, &hdr_id, &pkt_id, 54U, false, QcomIrisCodecAv1, 4U);
+    assert(qcom_iris_session_open(&s) == 0);
+    assert(g_sent[1].type == HFI_PROP_CODEC && g_sent[1].payload0 == HFI_CODEC_DECODE_AV1);
+    assert(qcom_iris_decoder_set_format(&s, 1920U, 1080U) == 0);
+    unsigned b_av1_in = g_sent_cnt;
+    assert(qcom_iris_decoder_start_input(&s) == 0);
+
+    /* Must subscribe AV1-specific change params & allocate PARTIAL_DATA (and 0 NON_COMV) */
+    int p_fg = find_pkt(b_av1_in, HFI_PROP_AV1_FILM_GRAIN_PRESENT, HFI_PORT_BITSTREAM);
+    int p_sb = find_pkt(b_av1_in, HFI_PROP_AV1_SUPER_BLOCK_ENABLED, HFI_PORT_BITSTREAM);
+    assert(p_fg >= 0 && p_sb >= 0);
+    unsigned partial_seen = 0, non_comv_seen = 0;
+    for (unsigned i = b_av1_in; i < g_sent_cnt; i++) {
+        if (g_sent[i].type == HFI_CMD_BUFFER && g_sent[i].buffer.type == HFI_BUFFER_PARTIAL_DATA)
+            partial_seen++;
+        if (g_sent[i].type == HFI_CMD_BUFFER && g_sent[i].buffer.type == HFI_BUFFER_NON_COMV)
+            non_comv_seen++;
+    }
+    assert(partial_seen >= 1U && non_comv_seen == 0U);
+
+    /* Settings change to 1920x1080 10-bit AV1 with film_grain + super_block */
+    deliver_settings_change(&s, 1920U, 1080U, true, 9U, 1U, 1U);
+    assert(g_sc_cnt == 1U && (g_last_sc.bit_depth & 0xFFFFU) == 10U && g_last_sc.output_stride == 3840U);
+    unsigned b_av1_out = g_sent_cnt;
+    assert(qcom_iris_decoder_start_output(&s, g_last_sc.output_width, g_last_sc.output_height) == 0);
+
+    /* Verify AV1 output sets LINEAR_STRIDE_SCANLINE (3840x1088) AND UBWC_STRIDE_SCANLINE + 11 DPB bufs */
+    int p_av1_lin = find_pkt(b_av1_out, HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PORT_RAW);
+    assert(p_av1_lin >= 0 && g_sent[p_av1_lin].payload0 == ((3840U << 16) | 1088U));
+    int p_av1_ubwc = find_pkt(b_av1_out, HFI_PROP_UBWC_STRIDE_SCANLINE, HFI_PORT_RAW);
+    assert(p_av1_ubwc >= 0 && g_sent[p_av1_ubwc].payload_info == HFI_PAYLOAD_64_PACKED &&
+           g_sent[p_av1_ubwc].payload0 != 0U && g_sent[p_av1_ubwc].payload1 != 0U);
+    unsigned dpb_seen = 0;
+    for (unsigned i = b_av1_out; i < g_sent_cnt; i++) {
+        if (g_sent[i].type == HFI_CMD_BUFFER && g_sent[i].buffer.type == HFI_BUFFER_DPB)
+            dpb_seen++;
+    }
+    assert(dpb_seen == 11U);
+    assert(qcom_iris_session_stop(&s, true) == 0);
+    assert(qcom_iris_session_stop(&s, false) == 0);
+    assert(qcom_iris_session_close(&s) == 0 && g_alloc_cnt == g_rel_cnt);
+
+    /* 4. P1.1: Mid-stream DRC (720p 8-bit -> 1080p 10-bit P010) releases old DPB + sends RESUME cleanly */
+    g_sent_cnt = 0; g_alloc_cnt = 0; g_rel_cnt = 0; g_sc_cnt = 0;
+    qcom_iris_session_init(&s, &g_rec_ops, &hdr_id, &pkt_id, 55U, false, QcomIrisCodecHevc, 4U);
+    assert(qcom_iris_session_open(&s) == 0);
+    assert(qcom_iris_decoder_start_input(&s) == 0);
+    deliver_settings_change(&s, 1280U, 720U, false, 4U, 0U, 0U);
+    assert(qcom_iris_decoder_start_output(&s, g_last_sc.output_width, g_last_sc.output_height) == 0 &&
+           s.state == QcomIrisStreaming);
+    unsigned alloc_after_first = g_alloc_cnt;
+    assert(alloc_after_first > 0U);
+
+    /* Trigger mid-stream DRC while Streaming */
+    deliver_settings_change(&s, 1920U, 1080U, true, 6U, 0U, 0U);
+    assert(g_sc_cnt == 2U && (s.sub_state & QcomIrisSubDrc) != 0U);
+    deliver_enc_buf_done(&s, HFI_BUFFER_RAW, HFI_PORT_RAW, 0U, 0x51000000ULL, 0U, HFI_BUF_FW_FLAG_PSC_LAST, 0ULL, 0U);
+    assert((s.sub_state & QcomIrisSubDrcLast) != 0U);
+
+    unsigned b_drc_stop = g_sent_cnt;
+    unsigned rel_before_drc_stop = g_rel_cnt;
+    assert(qcom_iris_session_stop(&s, false) == 0);
+    unsigned b_drc_out = g_sent_cnt;
+    assert(qcom_iris_decoder_start_output(&s, g_last_sc.output_width, g_last_sc.output_height) == 0 &&
+           s.state == QcomIrisStreaming);
+    /* Verify old DPB buffers were asked back with HFI_BUF_HOST_FLAG_RELEASE and freed when FW returns them */
+    unsigned dpb_rel_cmds = 0;
+    for (unsigned i = b_drc_stop; i < g_sent_cnt; i++) {
+        if (g_sent[i].type == HFI_CMD_BUFFER && g_sent[i].buffer.type == HFI_BUFFER_DPB &&
+            (g_sent[i].buffer.flags & HFI_BUF_HOST_FLAG_RELEASE)) {
+            dpb_rel_cmds++;
+            deliver_enc_buf_done(&s, HFI_BUFFER_DPB, HFI_PORT_RAW, g_sent[i].buffer.index,
+                                 g_sent[i].buffer.base_address, 0U, 0U, 0ULL, 0U);
+        }
+    }
+    assert(dpb_rel_cmds > 0U && g_rel_cnt == rel_before_drc_stop + dpb_rel_cmds);
+    int p_drc_str = find_pkt(b_drc_out, HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PORT_RAW);
+    assert(p_drc_str >= 0 && g_sent[p_drc_str].payload0 == ((3840U << 16) | 1088U));
+    int p_resume = find_pkt(b_drc_out, HFI_CMD_RESUME, HFI_PORT_BITSTREAM);
+    assert(p_resume >= 0);
+    assert(qcom_iris_session_stop(&s, true) == 0);
+    assert(qcom_iris_session_stop(&s, false) == 0);
+    assert(qcom_iris_session_close(&s) == 0 && g_alloc_cnt == g_rel_cnt);
+
+    /* 5. P1.1: KMD Circular Output FIFO Ring (wrap-around, peek, full-ring protection, zero overwrites) */
+    IRIS_OUT_FIFO fifo;
+    iris_out_fifo_init(&fifo);
+    assert(iris_out_fifo_empty(&fifo) && !iris_out_fifo_full(&fifo) && iris_out_fifo_count(&fifo) == 0U);
+    struct qcom_iris_frame f_in, f_out;
+    assert(!iris_out_fifo_peek(&fifo, &f_out));
+    assert(!iris_out_fifo_pop(&fifo, &f_out));
+
+    /* Fill to exact capacity (32), verify 33rd push rejected & dropped++ without clobbering slot 0 */
+    for (uint32_t i = 0; i < IRIS_OUT_FIFO_CAP; i++) {
+        memset(&f_in, 0, sizeof(f_in));
+        f_in.index = i; f_in.data_size = 1000U + i; f_in.timestamp = 100ULL * i;
+        assert(iris_out_fifo_push(&fifo, &f_in));
+    }
+    assert(iris_out_fifo_full(&fifo) && iris_out_fifo_count(&fifo) == IRIS_OUT_FIFO_CAP);
+    assert(iris_out_fifo_peek(&fifo, &f_out) && f_out.index == 0U && iris_out_fifo_count(&fifo) == IRIS_OUT_FIFO_CAP);
+    memset(&f_in, 0, sizeof(f_in));
+    f_in.index = 999U; f_in.data_size = 9999U;
+    assert(!iris_out_fifo_push(&fifo, &f_in));
+    assert(fifo.dropped == 1U);
+
+    /* Pop 16, push 16 more (wraps around ring boundary!), verify exact FIFO ordering across 128 cycles */
+    for (uint32_t i = 0; i < 16U; i++) {
+        assert(iris_out_fifo_pop(&fifo, &f_out));
+        assert(f_out.index == i && f_out.data_size == 1000U + i);
+    }
+    assert(iris_out_fifo_count(&fifo) == 16U);
+    for (uint32_t i = IRIS_OUT_FIFO_CAP; i < IRIS_OUT_FIFO_CAP + 16U; i++) {
+        memset(&f_in, 0, sizeof(f_in));
+        f_in.index = i; f_in.data_size = 1000U + i;
+        assert(iris_out_fifo_push(&fifo, &f_in));
+    }
+    assert(iris_out_fifo_full(&fifo));
+    for (uint32_t i = 16U; i < IRIS_OUT_FIFO_CAP + 16U; i++) {
+        assert(iris_out_fifo_pop(&fifo, &f_out));
+        assert(f_out.index == i && f_out.data_size == 1000U + i);
+    }
+    assert(iris_out_fifo_empty(&fifo));
+
+    /* Multi-wrap stress across 128 push/pop batches */
+    for (uint32_t round = 0; round < 128U; round++) {
+        memset(&f_in, 0, sizeof(f_in));
+        f_in.index = round; f_in.timestamp = (uint64_t)round * 33333ULL;
+        assert(iris_out_fifo_push(&fifo, &f_in));
+        assert(iris_out_fifo_pop(&fifo, &f_out));
+        assert(f_out.index == round && f_out.timestamp == (uint64_t)round * 33333ULL);
+    }
+    assert(iris_out_fifo_empty(&fifo));
+    printf("v24_p010_av1_drc_align_fifo: P010 byte stride, AV1 HFI+PARTIAL+UBWC, DRC, VP9/AV1 align=32, FIFO ring: ok\n");
+}
+
 int main(void) {
     test_hfi_gen2_encoder_h264_and_hevc();
+    test_v24_p010_av1_drc_align_and_fifo();
     test_encoder_mft_h264_and_hevc();
     test_encoder_codecapi_and_iyuv();
     test_encoder_mft_p010_and_d3d11_interop();
     test_d3d11va_bridge();
     assert(g_m_open == g_m_close);
-    printf("ALL P3 IRIS ENCODER + D3D11VA ASAN+UBSAN HOST TESTS PASSED!\n");
+    printf("ALL P3 + v2.4 IRIS DECODER/ENCODER/D3D11VA ASAN+UBSAN HOST TESTS PASSED!\n");
     return 0;
 }

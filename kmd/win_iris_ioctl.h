@@ -48,6 +48,12 @@
 #define IRIS_ENC_CFG_PREPEND_SPSPPS     (1U << 0)
 #define IRIS_ENC_CFG_P010               (1U << 1)
 
+/* Flags & status values for IOCTL_IRIS_DECODE_FRAME (100% ABI backward-compatible) */
+#define IRIS_DECODE_FLAG_DRAIN              (1U << 0)
+#define IRIS_DECODE_FLAG_NEED_MORE_INPUT    (1U << 1)
+#define IRIS_DECODE_STATUS_OK               0
+#define IRIS_DECODE_STATUS_NEED_MORE_INPUT  1
+
 /* Flags for IRIS_ENC_SUBMIT_REQ */
 #define IRIS_ENC_FLAG_FORCE_KEYFRAME    (1U << 0)
 #define IRIS_ENC_FLAG_DRAIN             (1U << 1)

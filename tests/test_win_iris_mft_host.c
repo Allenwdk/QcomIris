@@ -25,6 +25,10 @@ static int g_mock_flushes = 0;
 static int g_mock_drains = 0;
 static uint32_t g_mock_last_codec = 99;
 static int      g_mock_return_p010 = 0;
+static uint32_t g_mock_crop_w = 128U;
+static uint32_t g_mock_crop_h = 128U;
+static int      g_mock_drain_queue = 0;
+static int      g_mock_need_more_input = 0;
 static uint8_t g_mock_last_in[256];
 static uint32_t g_mock_last_in_len = 0;
 
@@ -57,30 +61,48 @@ BOOL mock_iris_ioctl(HANDLE h, DWORD code, void *inb, DWORD inl, void *outb, DWO
         WIN_IRIS_DECODE_REQ req = *(WIN_IRIS_DECODE_REQ *)inb;
         assert(req.session_handle == 1);
         assert(inl >= sizeof(WIN_IRIS_DECODE_REQ) + req.in_bytes);
-        uint32_t cap = req.in_bytes < sizeof(g_mock_last_in) ? req.in_bytes : (uint32_t)sizeof(g_mock_last_in);
-        memcpy(g_mock_last_in, (const uint8_t *)inb + sizeof(WIN_IRIS_DECODE_REQ), cap);
-        g_mock_last_in_len = cap;
-        g_mock_frames_decoded++;
-
-        uint32_t stride = g_mock_return_p010 ? 256U : 128U;
-        uint32_t pix_bytes = stride * 128U * 3U / 2U;
-        assert(outl >= sizeof(WIN_IRIS_DECODE_RESP) + pix_bytes);
+        if (req.in_bytes > 0U) {
+            uint32_t cap = req.in_bytes < sizeof(g_mock_last_in) ? req.in_bytes : (uint32_t)sizeof(g_mock_last_in);
+            memcpy(g_mock_last_in, (const uint8_t *)inb + sizeof(WIN_IRIS_DECODE_REQ), cap);
+            g_mock_last_in_len = cap;
+        }
         WIN_IRIS_DECODE_RESP *resp = (WIN_IRIS_DECODE_RESP *)outb;
         memset(resp, 0, sizeof(*resp));
-        resp->status = 0;
+
+        if ((req.in_bytes == 0U && g_mock_drain_queue <= 0) || (req.in_bytes > 0U && g_mock_need_more_input)) {
+            resp->status = IRIS_DECODE_STATUS_NEED_MORE_INPUT;
+            if (ret) *ret = sizeof(*resp);
+            return 1;
+        }
+        if (req.in_bytes == 0U) g_mock_drain_queue--;
+        g_mock_frames_decoded++;
+
+        uint32_t cw = g_mock_crop_w ? g_mock_crop_w : 128U;
+        uint32_t ch = g_mock_crop_h ? g_mock_crop_h : 128U;
+        uint32_t stride = g_mock_return_p010 ? ((cw * 2U + 255U) & ~255U) : ((cw + 127U) & ~127U);
+        uint32_t oh = (ch + 31U) & ~31U;
+        uint32_t pix_bytes = stride * oh * 3U / 2U;
+        if (outl < sizeof(WIN_IRIS_DECODE_RESP) + pix_bytes) {
+            pix_bytes = (outl > sizeof(WIN_IRIS_DECODE_RESP)) ? (outl - (DWORD)sizeof(WIN_IRIS_DECODE_RESP)) : 0U;
+        }
+        resp->status = IRIS_DECODE_STATUS_OK;
         resp->out_width = stride;
-        resp->out_height = 128;
-        resp->crop_width = 128;
-        resp->crop_height = 128;
+        resp->out_height = oh;
+        resp->crop_width = cw;
+        resp->crop_height = ch;
         resp->bit_depth = g_mock_return_p010 ? 10U : 8U;
         resp->picture_type = 1;
         resp->out_bytes = pix_bytes;
-        resp->timestamp_us = req.timestamp_us;
+        resp->timestamp_us = req.in_bytes ? req.timestamp_us : ((uint64_t)g_mock_frames_decoded * 33333ULL);
         resp->frames_decoded = (uint32_t)g_mock_frames_decoded;
         resp->irq_count = (uint32_t)g_mock_frames_decoded * 2U;
         uint8_t *pix = (uint8_t *)outb + sizeof(WIN_IRIS_DECODE_RESP);
-        memset(pix, g_mock_return_p010 ? 0x62 : 0x7A, stride * 128U);          /* Y plane */
-        memset(pix + stride * 128U, g_mock_return_p010 ? 0xB4 : 0x9C, stride * 64U); /* UV plane */
+        uint32_t y_bytes = stride * oh;
+        if (y_bytes > pix_bytes) y_bytes = pix_bytes;
+        memset(pix, g_mock_return_p010 ? 0x62 : 0x7A, y_bytes);
+        if (pix_bytes > y_bytes) {
+            memset(pix + y_bytes, g_mock_return_p010 ? 0xB4 : 0x9C, pix_bytes - y_bytes);
+        }
         if (ret) *ret = (DWORD)(sizeof(*resp) + pix_bytes);
         return 1;
     }
@@ -176,7 +198,47 @@ static void test_bitstream_norm(void) {
     assert(iris_normalize_bitstream(WIN_IRIS_CODEC_H264, avcc, sizeof(avcc), out, 8) == 0);
     assert(iris_normalize_bitstream(WIN_IRIS_CODEC_H264, NULL, 4, out, sizeof(out)) == 0);
     assert(iris_normalize_bitstream(WIN_IRIS_CODEC_H264, ab, 0, out, sizeof(out)) == 0);
-    printf("bitstream_norm: Annex-B, AVCC->Annex-B, VP9/AV1, fuzzing refusals: ok\n");
+    /* 5. AVCC (H.264) & HVCC (HEVC) out-of-band extradata -> Annex-B */
+    const uint8_t avcc_cfg[] = {
+        0x01, 0x64, 0x00, 0x1F, 0xFF, 0xE1,   /* ver=1, High, lenSize=4, 1 SPS */
+        0x00, 0x04, 0x67, 0x64, 0x00, 0x1F,   /* SPS (4 bytes) */
+        0x01,                                 /* 1 PPS */
+        0x00, 0x03, 0x68, 0xEE, 0x3C          /* PPS (3 bytes) */
+    };
+    n = iris_extract_extradata_annexb(WIN_IRIS_CODEC_H264, avcc_cfg, sizeof(avcc_cfg), out, sizeof(out));
+    const uint8_t expect_avcc_ab[] = {
+        0,0,0,1, 0x67,0x64,0x00,0x1F,
+        0,0,0,1, 0x68,0xEE,0x3C
+    };
+    assert(n == sizeof(expect_avcc_ab) && memcmp(out, expect_avcc_ab, n) == 0);
+
+    /* HEVC hvcC with 3 arrays: VPS (2B), SPS (3B), PPS (2B) */
+    uint8_t hvcc_cfg[23 + (3 + 2 + 2) + (3 + 2 + 3) + (3 + 2 + 2)];
+    memset(hvcc_cfg, 0, sizeof(hvcc_cfg));
+    hvcc_cfg[0] = 0x01; /* configurationVersion = 1 */
+    hvcc_cfg[21] = 0xFF; /* lengthSizeMinusOne = 3 */
+    hvcc_cfg[22] = 0x03; /* numOfArrays = 3 */
+    size_t hp = 23U;
+    hvcc_cfg[hp++] = 0xA0; hvcc_cfg[hp++] = 0x00; hvcc_cfg[hp++] = 0x01; /* VPS, 1 NALU */
+    hvcc_cfg[hp++] = 0x00; hvcc_cfg[hp++] = 0x02; hvcc_cfg[hp++] = 0x40; hvcc_cfg[hp++] = 0x01;
+    hvcc_cfg[hp++] = 0xA1; hvcc_cfg[hp++] = 0x00; hvcc_cfg[hp++] = 0x01; /* SPS, 1 NALU */
+    hvcc_cfg[hp++] = 0x00; hvcc_cfg[hp++] = 0x03; hvcc_cfg[hp++] = 0x42; hvcc_cfg[hp++] = 0x01; hvcc_cfg[hp++] = 0xAA;
+    hvcc_cfg[hp++] = 0xA2; hvcc_cfg[hp++] = 0x00; hvcc_cfg[hp++] = 0x01; /* PPS, 1 NALU */
+    hvcc_cfg[hp++] = 0x00; hvcc_cfg[hp++] = 0x02; hvcc_cfg[hp++] = 0x44; hvcc_cfg[hp++] = 0x01;
+    assert(hp == sizeof(hvcc_cfg));
+    n = iris_extract_extradata_annexb(WIN_IRIS_CODEC_HEVC, hvcc_cfg, sizeof(hvcc_cfg), out, sizeof(out));
+    const uint8_t expect_hvcc_ab[] = {
+        0,0,0,1, 0x40,0x01,
+        0,0,0,1, 0x42,0x01,0xAA,
+        0,0,0,1, 0x44,0x01
+    };
+    assert(n == sizeof(expect_hvcc_ab) && memcmp(out, expect_hvcc_ab, n) == 0);
+
+    /* Truncated avcC / hvcC / VP9 rejection */
+    assert(iris_extract_extradata_annexb(WIN_IRIS_CODEC_H264, avcc_cfg, 8, out, sizeof(out)) == 0);
+    assert(iris_extract_extradata_annexb(WIN_IRIS_CODEC_HEVC, hvcc_cfg, 25, out, sizeof(out)) == 0);
+    assert(iris_extract_extradata_annexb(WIN_IRIS_CODEC_VP9, avcc_cfg, sizeof(avcc_cfg), out, sizeof(out)) == 0);
+    printf("bitstream_norm: Annex-B, AVCC/HVCC extradata->Annex-B, VP9/AV1, fuzzing refusals: ok\n");
 }
 
 static void test_mft_lifecycle(void) {
@@ -462,6 +524,13 @@ static void test_mft_d3d11_aware_and_dxgi_output(void) {
     assert(tpix[pitch * 128U] == 0xB4 && tpix[pitch * 128U + 255U] == 0xB4);
     assert(out_s.ts == 666660);
     assert(dxgi_out.ref_cnt == 1 && dst_tex.ref_cnt == 1 && ddev.ref_cnt == 1 && dctx.ref_cnt == 1);
+
+    /* 3b. Second & third frames on same D3D11 texture MUST reuse persistent staging texture (zero new allocs!) */
+    assert(m->lpVtbl->ProcessInput(m, 0, (IMFSample *)&in_samp, 0) == S_OK);
+    assert(m->lpVtbl->ProcessOutput(m, 0, 1, &odb, &status) == S_OK);
+    assert(m->lpVtbl->ProcessInput(m, 0, (IMFSample *)&in_samp, 0) == S_OK);
+    assert(m->lpVtbl->ProcessOutput(m, 0, 1, &odb, &status) == S_OK);
+    assert(ddev.staging_created == 1 && dctx.map_calls == 3 && dctx.unmap_calls == 3 && dctx.copy_calls == 3);
     free(tpix);
 
     /* 4. Decode P010 -> IMF2DBuffer (Lock2D/Unlock2D with padded pitch) */
@@ -484,10 +553,122 @@ static void test_mft_d3d11_aware_and_dxgi_output(void) {
     printf("mft_d3d11_interop: MF_SA_D3D11_AWARE, SET_D3D_MANAGER, IMFDXGIBuffer P010 & IMF2DBuffer: ok\n");
 }
 
+static void test_mft_extradata_drc_drain_and_clone(void) {
+    IrisMft *m = iris_mft_create();
+    assert(m != NULL);
+
+    /* 1. Build real IMFAttributes-backed input IMFMediaType with avcC MF_MT_MPEG_SEQUENCE_HEADER */
+    IMFMediaType *in_mt = host_create_media_type();
+    assert(in_mt != NULL);
+    in_mt->lpVtbl->SetGUID(in_mt, &MF_MT_MAJOR_TYPE_g, &MFMediaType_Video_g);
+    in_mt->lpVtbl->SetGUID(in_mt, &MF_MT_SUBTYPE_g, &MFVideoFormat_H264_g);
+    in_mt->lpVtbl->SetUINT64(in_mt, &MF_MT_FRAME_SIZE_g, (128ULL << 32) | 128ULL);
+    const uint8_t avcc_hdr[] = {
+        0x01, 0x64, 0x00, 0x1F, 0xFF, 0xE1,
+        0x00, 0x04, 0x67, 0x64, 0x00, 0x1F,
+        0x01,
+        0x00, 0x03, 0x68, 0xEE, 0x3C
+    };
+    assert(in_mt->lpVtbl->SetBlob(in_mt, &MF_MT_MPEG_SEQUENCE_HEADER_g, avcc_hdr, (UINT32)sizeof(avcc_hdr)) == S_OK);
+    assert(m->lpVtbl->SetInputType(m, 0, in_mt, 0) == S_OK);
+
+    /* 2. Verify Mft_GetInputCurrentType returns an independent clone with identical GUIDs, frame size, and blob */
+    IMFMediaType *cloned = NULL;
+    assert(m->lpVtbl->GetInputCurrentType(m, 0, &cloned) == S_OK && cloned != NULL && cloned != in_mt);
+    GUID maj = {0}, sub = {0};
+    UINT64 fsz = 0;
+    UINT32 bsz = 0, bgot = 0;
+    uint8_t bcopy[32];
+    assert(cloned->lpVtbl->GetGUID(cloned, &MF_MT_MAJOR_TYPE_g, &maj) == S_OK && guid_eq(&maj, &MFMediaType_Video_g));
+    assert(cloned->lpVtbl->GetGUID(cloned, &MF_MT_SUBTYPE_g, &sub) == S_OK && guid_eq(&sub, &MFVideoFormat_H264_g));
+    assert(cloned->lpVtbl->GetUINT64(cloned, &MF_MT_FRAME_SIZE_g, &fsz) == S_OK && fsz == ((128ULL << 32) | 128ULL));
+    assert(cloned->lpVtbl->GetBlobSize(cloned, &MF_MT_MPEG_SEQUENCE_HEADER_g, &bsz) == S_OK && bsz == sizeof(avcc_hdr));
+    assert(cloned->lpVtbl->GetBlob(cloned, &MF_MT_MPEG_SEQUENCE_HEADER_g, bcopy, sizeof(bcopy), &bgot) == S_OK &&
+           bgot == sizeof(avcc_hdr) && memcmp(bcopy, avcc_hdr, sizeof(avcc_hdr)) == 0);
+    assert(cloned->lpVtbl->Release(cloned) == 0);
+    assert(in_mt->lpVtbl->Release(in_mt) == 1); /* MFT still holds its own ref */
+
+    /* Negotiate initial NV12 output */
+    MockMT mt_nv12 = { &g_MockMTVtbl, MFMediaType_Video_g, MFVideoFormat_NV12_g, (128ULL << 32) | 128ULL };
+    assert(m->lpVtbl->SetOutputType(m, 0, (IMFMediaType *)&mt_nv12, 0) == S_OK);
+
+    /* 3. Sample 0 MUST prepend Annex-B SPS/PPS from avcC before the IDR slice */
+    uint8_t avcc_idr[] = { 0,0,0,4, 0x65,0x88,0x84,0x21 };
+    MockBuf in_buf = { &g_MockBufVtbl, avcc_idr, sizeof(avcc_idr), sizeof(avcc_idr) };
+    MockSample in_samp = { &g_MockSampVtbl, &in_buf, 100000 };
+    assert(m->lpVtbl->ProcessInput(m, 0, (IMFSample *)&in_samp, 0) == S_OK);
+    const uint8_t expect_s0[] = {
+        0,0,0,1, 0x67,0x64,0x00,0x1F,
+        0,0,0,1, 0x68,0xEE,0x3C,
+        0,0,0,1, 0x65,0x88,0x84,0x21
+    };
+    assert(g_mock_last_in_len == sizeof(expect_s0) && memcmp(g_mock_last_in, expect_s0, sizeof(expect_s0)) == 0);
+
+    uint8_t out_pix[512 * 256 * 3 / 2];
+    MockBuf out_buf = { &g_MockBufVtbl, out_pix, sizeof(out_pix), 0 };
+    MockSample out_samp = { &g_MockSampVtbl, &out_buf, 0 };
+    MFT_OUTPUT_DATA_BUFFER odb = { 0, (IMFSample *)&out_samp, 0, NULL };
+    DWORD status = 0;
+    assert(m->lpVtbl->ProcessOutput(m, 0, 1, &odb, &status) == S_OK);
+
+    /* Sample 1 must NOT re-prepend SPS/PPS */
+    assert(m->lpVtbl->ProcessInput(m, 0, (IMFSample *)&in_samp, 0) == S_OK);
+    const uint8_t expect_s1[] = { 0,0,0,1, 0x65,0x88,0x84,0x21 };
+    assert(g_mock_last_in_len == sizeof(expect_s1) && memcmp(g_mock_last_in, expect_s1, sizeof(expect_s1)) == 0);
+    assert(m->lpVtbl->ProcessOutput(m, 0, 1, &odb, &status) == S_OK);
+
+    /* 4. Mid-stream DRC + P010 format change -> ProcessOutput returns MF_E_TRANSFORM_STREAM_CHANGE! */
+    g_mock_return_p010 = 1;
+    g_mock_crop_w = 256U;
+    g_mock_crop_h = 192U;
+    assert(m->lpVtbl->ProcessInput(m, 0, (IMFSample *)&in_samp, 0) == S_OK);
+    odb.dwStatus = 0;
+    assert(m->lpVtbl->ProcessOutput(m, 0, 1, &odb, &status) == MF_E_TRANSFORM_STREAM_CHANGE);
+    assert(odb.dwStatus == MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE);
+
+    /* GetOutputAvailableType(0, 0) must now offer P010 at index 0 with 256x192 and 512B stride */
+    IMFMediaType *new_out = NULL;
+    assert(m->lpVtbl->GetOutputAvailableType(m, 0, 0, &new_out) == S_OK && new_out != NULL);
+    UINT32 new_stride = 0;
+    assert(new_out->lpVtbl->GetGUID(new_out, &MF_MT_SUBTYPE_g, &sub) == S_OK && guid_eq(&sub, &MFVideoFormat_P010_g));
+    assert(new_out->lpVtbl->GetUINT64(new_out, &MF_MT_FRAME_SIZE_g, &fsz) == S_OK && fsz == ((256ULL << 32) | 192ULL));
+    assert(new_out->lpVtbl->GetUINT32(new_out, &MF_MT_DEFAULT_STRIDE_g, &new_stride) == S_OK && new_stride == 512U);
+    assert(m->lpVtbl->SetOutputType(m, 0, new_out, 0) == S_OK);
+    assert(new_out->lpVtbl->Release(new_out) == 0);
+
+    /* Next ProcessOutput delivers the buffered post-DRC P010 frame without losing it! */
+    out_buf.cur = 0;
+    assert(m->lpVtbl->ProcessOutput(m, 0, 1, &odb, &status) == S_OK);
+    assert(out_buf.cur == 512U * 192U * 3U / 2U);
+
+    /* 5. MFT_MESSAGE_COMMAND_DRAIN drains ALL 3 queued FIFO frames through ProcessOutput! */
+    g_mock_drain_queue = 3;
+    assert(m->lpVtbl->ProcessMessage(m, 1U /* DRAIN */, 0U) == S_OK);
+    DWORD out_st = 0;
+    assert(m->lpVtbl->GetOutputStatus(m, &out_st) == S_OK && out_st == 1U);
+    int drained = 0;
+    while (m->lpVtbl->ProcessOutput(m, 0, 1, &odb, &status) == S_OK) {
+        drained++;
+        assert(drained <= 4);
+    }
+    assert(drained == 3);
+    assert(m->lpVtbl->ProcessOutput(m, 0, 1, &odb, &status) == MF_E_TRANSFORM_NEED_MORE_INPUT);
+
+    /* Reset mock globals */
+    g_mock_return_p010 = 0;
+    g_mock_crop_w = 128U;
+    g_mock_crop_h = 128U;
+    g_mock_drain_queue = 0;
+
+    assert(m->lpVtbl->Release(m) == 0);
+    printf("mft_hardening: avcC prepend, cloned GetInputCurrentType, DRC STREAM_CHANGE P010, multi-frame DRAIN FIFO: ok\n");
+}
+
 int main(void) {
     test_bitstream_norm();
     test_mft_lifecycle();
     test_mft_d3d11_aware_and_dxgi_output();
+    test_mft_extradata_drc_drain_and_clone();
     assert(g_mock_open_cnt == g_mock_close_cnt);
     printf("ALL WIN_QCOM_IRIS_MFT ASAN+UBSAN HOST TESTS PASSED!\n");
     return 0;
