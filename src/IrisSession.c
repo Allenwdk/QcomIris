@@ -664,11 +664,13 @@ static int config_param(struct qcom_iris_session *s, uint32_t type, bool input)
                             ((!s->encoder && s->caps[QcomIrisCapBitDepth].value == BIT_DEPTH_10) ||
                              (s->encoder && s->enc_is_p010)) ? HFI_COLOR_FMT_P010 : HFI_COLOR_FMT_NV12);
     case HFI_PROP_LINEAR_STRIDE_SCANLINE: {
+        /* Linux mainline iris_hfi_gen2_set_linear_stride_scanline():
+         * Decoder passes aligned pixel width (fmt_dst->width = ALIGN(w, 128)),
+         * NOT byte stride — VPU firmware multiplies by 2 internally for P010.
+         * Passing byte stride (3840) caused 2x DMA overrun & IRIS_FW system error! */
         uint32_t stride, scanline;
         if (!s->encoder) {
-            const bool p010 = (s->caps[QcomIrisCapBitDepth].value == BIT_DEPTH_10);
-            stride = s->dst_stride ? s->dst_stride
-                                   : (p010 ? ALIGN_UP(s->dst_width * 2u, 256u) : ALIGN_UP(s->dst_width, 128u));
+            stride   = s->dst_width ? s->dst_width : ALIGN_UP(s->src_width, 128u);
             scanline = s->dst_height;
         } else {
             stride = s->enc_stride;

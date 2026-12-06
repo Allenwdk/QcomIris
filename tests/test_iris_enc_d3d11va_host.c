@@ -1283,9 +1283,12 @@ static void test_v24_p010_av1_drc_align_and_fifo(void) {
     int p_cf = find_pkt(b_p010, HFI_PROP_COLOR_FORMAT, HFI_PORT_RAW);
     assert(p_cf >= 0 && g_sent[p_cf].payload0 == HFI_COLOR_FMT_P010);
     int p_str = find_pkt(b_p010, HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PORT_RAW);
+    /* Linux mainline iris_hfi_gen2_set_linear_stride_scanline(): decoder passes
+     * pixel-aligned fmt_dst->width (3840), NOT byte stride (7680); firmware
+     * doubles internally for HFI_COLOR_FMT_P010. */
     assert(p_str >= 0 && g_sent[p_str].payload_info == HFI_PAYLOAD_64_PACKED &&
-           g_sent[p_str].payload0 == ((7680U << 16) | 2176U) &&
-           g_sent[p_str].payload1 == ((7680U << 16) | 1088U));
+           g_sent[p_str].payload0 == ((3840U << 16) | 2176U) &&
+           g_sent[p_str].payload1 == ((3840U << 16) | 1088U));
     assert(qcom_iris_session_stop(&s, true) == 0);
     assert(qcom_iris_session_stop(&s, false) == 0);
     assert(qcom_iris_session_close(&s) == 0 && g_alloc_cnt == g_rel_cnt);
@@ -1333,9 +1336,9 @@ static void test_v24_p010_av1_drc_align_and_fifo(void) {
     unsigned b_av1_out = g_sent_cnt;
     assert(qcom_iris_decoder_start_output(&s, g_last_sc.output_width, g_last_sc.output_height) == 0);
 
-    /* Verify AV1 output sets LINEAR_STRIDE_SCANLINE (3840x1088) AND UBWC_STRIDE_SCANLINE + 11 DPB bufs */
+    /* Verify AV1 output sets LINEAR_STRIDE_SCANLINE (pixel width 1920x1088 per Linux mainline) AND UBWC_STRIDE_SCANLINE + 11 DPB bufs */
     int p_av1_lin = find_pkt(b_av1_out, HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PORT_RAW);
-    assert(p_av1_lin >= 0 && g_sent[p_av1_lin].payload0 == ((3840U << 16) | 1088U));
+    assert(p_av1_lin >= 0 && g_sent[p_av1_lin].payload0 == ((1920U << 16) | 1088U));
     int p_av1_ubwc = find_pkt(b_av1_out, HFI_PROP_UBWC_STRIDE_SCANLINE, HFI_PORT_RAW);
     assert(p_av1_ubwc >= 0 && g_sent[p_av1_ubwc].payload_info == HFI_PAYLOAD_64_PACKED &&
            g_sent[p_av1_ubwc].payload0 != 0U && g_sent[p_av1_ubwc].payload1 != 0U);
@@ -1384,7 +1387,7 @@ static void test_v24_p010_av1_drc_align_and_fifo(void) {
     }
     assert(dpb_rel_cmds > 0U && g_rel_cnt == rel_before_drc_stop + dpb_rel_cmds);
     int p_drc_str = find_pkt(b_drc_out, HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PORT_RAW);
-    assert(p_drc_str >= 0 && g_sent[p_drc_str].payload0 == ((3840U << 16) | 1088U));
+    assert(p_drc_str >= 0 && g_sent[p_drc_str].payload0 == ((1920U << 16) | 1088U));
     int p_resume = find_pkt(b_drc_out, HFI_CMD_RESUME, HFI_PORT_BITSTREAM);
     assert(p_resume >= 0);
     assert(qcom_iris_session_stop(&s, true) == 0);
