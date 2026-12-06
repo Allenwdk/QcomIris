@@ -107,6 +107,12 @@ int main(void)
     refuse_at = SIZE_MAX;
     assert(!qcom_iris_mmu_map(&m, a, 3, 4096, &ia) && ia == QCOM_IRIS_IOVA_BASE);
     assert(!qcom_iris_mmu_unmap(&m, ia, 16384) && !qcom_iris_mmu_unmap(&m, ib, 3 << 20) && !m.count && !m.iova.allocated);
+    assert(!qcom_iris_mmu_map_device(&m, 0xffade000, 0x17421000));
+    const uint64_t device_leaf = walk(&m, 0xffade000);
+    assert((device_leaf & 0x0000fffffffff000ull) == 0x17421000 && ((device_leaf >> 2) & 7) == ArmSmmu4KDevice);
+    assert(qcom_iris_mmu_map_device(&m, 0xffade000, 0x17422000) == -EBUSY);
+    assert(qcom_iris_mmu_map_device(&m, QCOM_IRIS_IOVA_BASE, 0x17421000) == -EINVAL);
+    assert(!qcom_iris_mmu_unmap(&m, 0xffade000, 4096) && !m.count && !m.iova.allocated);
     assert(!qcom_iris_mmu_disable(&m));
     memcpy(&sctlr, regs + cb, 4);
     assert(!(sctlr & 1));

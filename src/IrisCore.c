@@ -31,7 +31,6 @@ static int power_on(struct qcom_iris_core *c)
     if (ret) return ret;
     ret = c->ops->power_on_hardware(c->ops->context);
     if (ret) {
-        qcom_iris_vpu_power_off_controller(&c->vpu);
         c->ops->power_off_controller(c->ops->context);
         return ret;
     }
@@ -43,15 +42,19 @@ static int power_on(struct qcom_iris_core *c)
 }
 
 /* iris_vpu_power_off with the vpu3 register halves */
-static void power_off(struct qcom_iris_core *c)
+static int power_off(struct qcom_iris_core *c)
 {
-    if (!c->powered) return;
+    if (!c->powered) return 0;
     qcom_iris_vpu3_power_off_hardware(&c->vpu, c->num_vpp_pipe);
-    c->ops->power_off_hardware(c->ops->context);
-    qcom_iris_vpu_power_off_controller(&c->vpu);
-    c->ops->power_off_controller(c->ops->context);
+    int ret = c->ops->power_off_hardware(c->ops->context);
+    if (!ret) ret = c->ops->power_off_controller(c->ops->context);
+    if (ret) {
+        c->state = QcomIrisCoreError;
+        return ret;
+    }
     c->powered = false;
     if (!qcom_iris_vpu_watchdog(c->intr_status)) c->ops->disable_irq(c->ops->context);
+    return 0;
 }
 
 static int write_locked(struct qcom_iris_core *c, const void *message, uint32_t size)
@@ -64,6 +67,10 @@ static int write_locked(struct qcom_iris_core *c, const void *message, uint32_t 
 
 static int boot(struct qcom_iris_core *c)
 {
+    if (c->ops->prepare_boot) {
+        const int error = c->ops->prepare_boot(c->ops->context);
+        if (error) return error;
+    }
     uint32_t status = 0;
     const int ret = qcom_iris_vpu_boot(&c->vpu, c->queues.device_addr, qcom_iris_uc_region_size(), c->sfr_device_addr, &status);
     if (ret) {note(c, ret == -1 ? "iris: firmware rejected the UC region" : "iris: firmware did not boot"); return -ETIMEDOUT;}
@@ -79,7 +86,7 @@ int qcom_iris_core_init(struct qcom_iris_core *c)
     int ret = power_on(c);
     if (ret) goto error;
     ret = c->ops->load_firmware(c->ops->context);
-    if (ret) goto power;
+    if (ret) goto firmware;
     ret = boot(c);
     if (ret) goto firmware;
     uint32_t n = qcom_iris_system_init(c->command, sizeof c->command, &c->header_id, &c->packet_id);
@@ -106,26 +113,31 @@ int qcom_iris_core_init(struct qcom_iris_core *c)
         return -ETIMEDOUT;
     }
     return c->state == QcomIrisCoreInit ? 0 : -EIO;
-firmware:
-    c->ops->unload_firmware(c->ops->context);
-power:
-    power_off(c);
+firmware: {
+    int cleanup = c->ops->unload_firmware(c->ops->context);
+    if (!cleanup) cleanup = power_off(c);
+    if (cleanup) {
+        c->state = QcomIrisCoreError;
+        return cleanup;
+    }
+}
 error:
     c->state = QcomIrisCoreDeinit;
     return ret;
 }
 
-void qcom_iris_core_deinit(struct qcom_iris_core *c)
+int qcom_iris_core_deinit(struct qcom_iris_core *c)
 {
-    /* pm_runtime_resume_and_get first: the firmware is unloaded and the core powered off from the resumed state */
-    const int resumed = c->suspended ? qcom_iris_core_get(c) : (c->usage++, 0);
-    if (c->state != QcomIrisCoreDeinit) {
-        c->ops->unload_firmware(c->ops->context);
-        if (!resumed) power_off(c);
-        c->state = QcomIrisCoreDeinit;
+    if (c->state == QcomIrisCoreDeinit) return 0;
+    int ret = c->suspended ? qcom_iris_core_get(c) : (c->usage++, 0);
+    if (!ret) {
+        ret = c->ops->unload_firmware(c->ops->context);
+        if (!ret) ret = power_off(c);
+        if (c->usage) c->usage--;
     }
-    c->usage--;
-    c->suspended = false;
+    c->state = ret ? QcomIrisCoreError : QcomIrisCoreDeinit;
+    if (!ret) c->suspended = false;
+    return ret;
 }
 
 /* iris_hfi_pm_suspend */
@@ -141,8 +153,7 @@ static int suspend(struct qcom_iris_core *c)
     }
     }
     if (c->ops->set_remote_state(c->ops->context, false)) return -EIO;
-    power_off(c);
-    return 0;
+    return power_off(c);
 skip:
     c->last_busy_ms = c->ops->now_ms(c->ops->context);
     note(c, "iris: skip power collapse");
@@ -297,6 +308,5 @@ bool qcom_iris_core_thread(struct qcom_iris_core *c)
 void qcom_iris_core_recover(struct qcom_iris_core *c)
 {
     c->recoveries++;
-    qcom_iris_core_deinit(c);
-    qcom_iris_core_init(c);
+    if (!qcom_iris_core_deinit(c)) qcom_iris_core_init(c);
 }

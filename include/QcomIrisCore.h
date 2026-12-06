@@ -30,11 +30,11 @@ struct qcom_iris_core_ops {
     int (*power_on_controller)(void *context);
     int (*power_on_hardware)(void *context);
     int (*set_hwmode)(void *context);
-    void (*power_off_hardware)(void *context);
-    void (*power_off_controller)(void *context);
+    int (*power_off_hardware)(void *context);
+    int (*power_off_controller)(void *context);
     /* iris_fw_load (the image into its carveout, authentication and reset, content protection), iris_fw_unload, iris_set_hw_state */
     int (*load_firmware)(void *context);
-    void (*unload_firmware)(void *context);
+    int (*unload_firmware)(void *context);
     int (*set_remote_state)(void *context, bool resume);
     /* The interrupt line: power-on enables it, power-off disables it (the thread left it disabled after a watchdog). */
     void (*enable_irq)(void *context);
@@ -48,6 +48,7 @@ struct qcom_iris_core_ops {
     void (*schedule_suspend)(void *context, unsigned milliseconds);
     uint64_t (*now_ms)(void *context);
     void (*log)(void *context, const char *text);           /* firmware debug strings and errors; optional */
+    int (*prepare_boot)(void *context);                     /* SM7675/Cliffs presets & firmware MMIO mmap ABI; optional */
 };
 
 struct qcom_iris_core {
@@ -78,7 +79,7 @@ void qcom_iris_core_setup(struct qcom_iris_core *, const struct qcom_iris_core_o
 /* iris_core_init with iris_wait_for_system_response: 0 once the firmware answered the init, the state otherwise. The caller holds
  * a get around it and puts after, as iris_open does, so an idle core power-collapses after the autosuspend delay. */
 int qcom_iris_core_init(struct qcom_iris_core *);
-void qcom_iris_core_deinit(struct qcom_iris_core *);
+int qcom_iris_core_deinit(struct qcom_iris_core *);
 /* pm_runtime_resume_and_get / pm_runtime_put_autosuspend: a get resumes a suspended core. */
 int qcom_iris_core_get(struct qcom_iris_core *);
 void qcom_iris_core_put(struct qcom_iris_core *);

@@ -41,7 +41,8 @@ static ArmSmmu4KStatus validate(const ArmSmmu4KConfig *c,const ArmSmmu4KResult *
         const ArmSmmu4KRange *r=&a->ranges[i];
         if(!r->bytes || ((r->iova|r->physical|r->bytes)&4095) ||
             !(r->permissions&ArmSmmu4KRead) || (r->permissions&~15u) ||
-            r->writeback>1 || (r->shareability!=2 && r->shareability!=3) ||
+            (r->writeback > ArmSmmu4KDevice ||
+             (r->writeback == ArmSmmu4KDevice && (r->permissions & ArmSmmu4KExecute))) || (r->shareability!=2 && r->shareability!=3) ||
             r->physical>=limit || r->bytes>limit-r->physical ||
             (b->upper_region?(r->iova<UINT64_MAX-span+1 || r->bytes-1>UINT64_MAX-r->iova):
              (r->iova>=span || r->bytes>span-r->iova)))return ArmSmmu4KBadRange;
@@ -88,7 +89,7 @@ static ArmSmmu4KStatus walk(Walk *w,uint64_t table,unsigned level,uint64_t base)
             if(!(r->permissions&ArmSmmu4KExecute))expected|=UINT64_C(3)<<53;
             if(!(r->permissions&ArmSmmu4KPrivileged))expected|=1u<<6;
             if(!(r->permissions&ArmSmmu4KWrite))expected|=1u<<7;
-            if(r->writeback)expected|=1u<<2;
+            expected |= (uint64_t)r->writeback << 2;
             w->r->expected_descriptor=expected;
             if(w->r->iova!=r->iova+w->offset || d!=expected)return ArmSmmu4KStateMismatch;
             ++w->r->leaf_pages;w->offset+=PAGE;

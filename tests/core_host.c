@@ -110,10 +110,11 @@ static char last_log[160];
 static int ctrl_on(void *c) {(void)c; step("ctrl-on"); return 0;}
 static int hw_on(void *c) {(void)c; step("hw-on"); return 0;}
 static int hwmode(void *c) {(void)c; step("hwmode"); return 0;}
-static void hw_off(void *c) {(void)c; step("hw-off");}
-static void ctrl_off(void *c) {(void)c; step("ctrl-off");}
+static int hw_off(void *c) {(void)c; step("hw-off"); return 0;}
+static int ctrl_off(void *c) {(void)c; step("ctrl-off"); return 0;}
 static int load(void *c) {(void)c; step("load"); return 0;}
-static void unload(void *c) {(void)c; step("unload");}
+static int unload_error;
+static int unload(void *c) {(void)c; step("unload"); return unload_error;}
 static int remote(void *c, bool resume) {(void)c; step(resume ? "remote-on" : "remote-off"); return 0;}
 static void enable_irq(void *c) {(void)c; assert(!irq_enabled); irq_enabled = true; step("irq-on");}
 static void disable_irq(void *c) {(void)c; assert(irq_enabled); irq_enabled = false; step("irq-off");}
@@ -131,7 +132,7 @@ static void suspend_later(void *c, unsigned ms) {(void)c; scheduled_suspend = (i
 static uint64_t now_ms(void *c) {(void)c; return now;}
 static void log_text(void *c, const char *t) {(void)c; snprintf(last_log, sizeof last_log, "%s", t);}
 static const struct qcom_iris_core_ops ops = {NULL, ctrl_on, hw_on, hwmode, hw_off, ctrl_off, load, unload, remote, enable_irq, disable_irq,
-                                              wait_init, signal_init, recovery, suspend_later, now_ms, log_text};
+                                              wait_init, signal_init, recovery, suspend_later, now_ms, log_text, NULL};
 
 /* a session that only records its failure */
 static unsigned failures;
@@ -147,7 +148,7 @@ int main(void)
     assert(!qcom_iris_core_init(&core));
     assert(!strcmp(trace, "ctrl-on hw-on irq-on load hwmode "));
     assert(regs[0xa0054 / 4] == 0x26000000 && regs[0xa005c / 4] == 0x26400001 && regs[0xa0048 / 4] == 1);
-    assert(core.state == QcomIrisCoreInit && commands == 3 && inits == 1 && versions == 1 && ifpcs == 1 && doorbells == 3);
+    assert(core.state == QcomIrisCoreInit && commands == 3 && inits == 1 && versions == 1 && ifpcs == 1 && pc_preps == 0 && doorbells == 3);
     assert(!strncmp(core.version, "video-firmware.3.1", 18) && !strcmp(last_log, "fw: ready  "));
     assert(!qcom_iris_core_init(&core) && inits == 1);   /* already initialized */
 
@@ -194,6 +195,13 @@ int main(void)
     qcom_iris_core_recover(&core);
     assert(!strncmp(trace, "unload hw-off ctrl-off ctrl-on hw-on irq-on load hwmode ", 56) && core.state == QcomIrisCoreInit && inits == 2);
     qcom_iris_core_remove_session(&core, &session);
+
+    /* A failed PAS shutdown leaves the clocks and firmware-owned queues intact. */
+    unload_error = -EIO;
+    trace[0] = 0;
+    assert(qcom_iris_core_deinit(&core) == -EIO && core.powered && core.state == QcomIrisCoreError);
+    assert(!strcmp(trace, "unload "));
+    unload_error = 0;
 
     /* the firmware refuses the init; then nobody answers */
     qcom_iris_core_deinit(&core);

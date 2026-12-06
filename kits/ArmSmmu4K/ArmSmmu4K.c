@@ -30,7 +30,8 @@ static ArmSmmu4KStatus build_region(const ArmSmmu4KConfig *config,
     for (size_t i = 0; i < range_count; ++i) {
         const ArmSmmu4KRange *r = &ranges[i];
         if (!r->bytes || ((r->iova | r->physical | r->bytes) & 4095) ||
-            (!(r->permissions & ArmSmmu4KRead) || (r->permissions & ~15u)) || r->writeback > 1 || (r->shareability != 2 && r->shareability != 3) ||
+            (!(r->permissions & ArmSmmu4KRead) || (r->permissions & ~15u)) || (r->writeback > ArmSmmu4KDevice ||
+             (r->writeback == ArmSmmu4KDevice && (r->permissions & ArmSmmu4KExecute))) || (r->shareability != 2 && r->shareability != 3) ||
             r->physical >= output_limit || r->bytes > output_limit - r->physical)
             return ArmSmmu4KBadRange;
         if (upper ? (r->iova < UINT64_MAX-input_limit+1 || r->bytes-1 > UINT64_MAX-r->iova) :
@@ -73,7 +74,7 @@ static ArmSmmu4KStatus build_region(const ArmSmmu4KConfig *config,
         if (!(r->permissions & ArmSmmu4KPrivileged)) attributes |= 1u << 6;
         if (!(r->permissions & ArmSmmu4KWrite)) attributes |= 1u << 7;
         attributes |= (uint64_t)r->shareability << 8;
-        if (r->writeback) attributes |= 1u << 2;
+        attributes |= (uint64_t)r->writeback << 2;
         for (uint64_t offset = 0; offset < r->bytes; offset += PAGE_BYTES) {
             uint64_t va = r->iova + offset;
             size_t table = 0;

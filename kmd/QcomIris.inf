@@ -24,7 +24,8 @@ WinQcomIrisMft_x86.dll = 1
 %Mfg% = Standard,NTARM64
 
 [Standard.NTARM64]
-%DevDesc% = QcomIris_Inst, ACPI\SHNG0008
+%DevDesc% = QcomIris_Inst, ACPI\QCOM0733
+%DevDesc% = QcomIris_Inst, ACPI\UKEV0001
 
 [QcomIris_Inst.NTARM64]
 CopyFiles = QcomIris_Copy, QcomIris_Mft64, QcomIris_Mft32
@@ -51,5 +52,5 @@ ServiceBinary = %13%\QcomIris.sys
 [Strings]
 Mfg      = "Xiaomi / Qualcomm"
 DiskName = "QcomIris Installation Disk"
-DevDesc  = "Qualcomm SM8550 Iris v3 Hardware Video Decoder & Encoder"
-SvcDesc  = "Qualcomm SM8550 Iris v3 Video Codec Service"
+DevDesc  = "Qualcomm SM7675 Iris v3 Hardware Video Decoder & Encoder"
+SvcDesc  = "Qualcomm SM7675 Iris v3 Video Codec Service"

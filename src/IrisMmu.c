@@ -46,7 +46,8 @@ int qcom_iris_mmu_prepare(struct qcom_iris_mmu *m, const struct qcom_iris_mmu_me
     uint64_t root = 0;
     volatile uint64_t *mapping = NULL;
     if (pages->allocate(pages->cookie, &root, &mapping)) return -ENOMEM;
-    m->arena = (ArmSmmu4KLiveArena){{32, output_bits, root, QCOM_IRIS_IOVA_END / 4096}, 0, QCOM_IRIS_IOVA_END, 0, pages, NULL, 0};
+    const uint64_t arena_bytes = UINT64_C(1) << 32;
+    m->arena = (ArmSmmu4KLiveArena){{32, output_bits, root, arena_bytes / 4096}, 0, arena_bytes, 0, pages, NULL, 0};
     ArmSmmu4KStatus s = ArmSmmu4KLivePrepare(&m->arena, &m->state);
     ArmSmmu4KLiveResult audit;
     if (s == ArmSmmu4KSuccess) s = ArmSmmu4KLiveAudit(&m->arena, &m->state, NULL, 0, &audit);
@@ -145,6 +146,27 @@ int qcom_iris_mmu_map(struct qcom_iris_mmu *m, const struct qcom_iris_segment *s
     return 0;
 }
 
+int qcom_iris_mmu_map_device(struct qcom_iris_mmu *m, uint32_t iova, uint64_t physical)
+{
+    if (!m->programmed || m->poisoned) return -EIO;
+    if (iova < QCOM_IRIS_IOVA_END || ((iova | physical) & 4095)) return -EINVAL;
+    const size_t index = lower_bound(m, iova);
+    if (index < m->count && m->ranges[index].iova == iova) return -EBUSY;
+    if (!reserve(m, &m->changes, &m->change_capacity, 0, 1) ||
+        !reserve(m, &m->ranges, &m->capacity, m->count, m->count + 1)) return -ENOMEM;
+    m->changes[0] = (ArmSmmu4KRange){iova, physical, 4096, ArmSmmu4KRead | ArmSmmu4KWrite, ArmSmmu4KDevice, 2};
+    const ArmSmmu4KStatus status = update(m, 1, 1);
+    m->last_status = status;
+    if (status != ArmSmmu4KSuccess) {
+        m->poisoned = m->state.poisoned;
+        return status_errno(status);
+    }
+    memmove(m->ranges + index + 1, m->ranges + index, (m->count - index) * sizeof *m->ranges);
+    m->ranges[index] = m->changes[0];
+    ++m->count;
+    return 0;
+}
+
 int qcom_iris_mmu_unmap(struct qcom_iris_mmu *m, uint32_t iova, uint64_t bytes)
 {
     if (!m->programmed || m->poisoned) return -EIO;
@@ -161,7 +183,7 @@ int qcom_iris_mmu_unmap(struct qcom_iris_mmu *m, uint32_t iova, uint64_t bytes)
     if (s != ArmSmmu4KSuccess) {m->poisoned = true; return status_errno(s);}
     memmove(m->ranges + first, m->ranges + last, (m->count - last) * sizeof *m->ranges);
     m->count -= n;
-    qcom_iris_iova_free(&m->iova, iova, bytes);
+    if (iova < QCOM_IRIS_IOVA_END) qcom_iris_iova_free(&m->iova, iova, bytes);
     return 0;
 }
 

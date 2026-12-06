@@ -1,21 +1,20 @@
 /*
- * QcomIris.c - Native Windows 11 ARM64 SM8550 Iris v3 Hardware Video Codec KMD
- * for Xiaomi Pad 6S Pro (sheng, ACPI\SHNG0008\0).
+ * QcomIris.c - Native Windows 11 ARM64 SM7675 Iris v3 Hardware Video Codec KMD
+ * for Xiaomi Pad 7 (uke, ACPI\QCOM0733\0 / UKEV0001).
  *
  * Strictly interrupt-driven (GIC_SPI 174 / GSIV 0xCE, ZERO polling):
- *   - Apps SMMU (0x15000000) 4K Stage-1 domain for SIDs 0x1940 & 0x1947 (ArmSmmu4K + Sm8550AppsSmmu)
- *   - VIDEO_CC (0x0AAF0000) + GCC clocks/GDSCs/resets (Sm8550VideoCc, MVS0 1332 MHz / core 444 MHz)
- *   - RPMh nominal rails (mmcx.lvl, mxc.lvl, MM1)
- *   - PAS 9 firmware authentication (C:\Windows\System32\drivers\WinShengFw\fw_video\vpu30_4v.mbn)
- *     + tz_cp_config_vpu3 SCM (0x0C, 0x08)
- *   - Mainline HFI Gen2 Core + Session state machine:
- *       * Decoder: H.264 / HEVC / VP9 / AV1 -> NV12 / P010
- *       * Encoder: NV12 -> H.264 / HEVC Annex-B
- *   - Exposes \\.\QcomIris (and legacy alias \\.\WinQcomIris) IOCTLs for QcomIrisMft.dll and iris_verify.exe
+ *   - Coexists with uke-soc-arb.sys (Apps SMMU Stage-1 LPAE CB/SMR for SIDs 0x1940 & 0x1947,
+ *     plus RPMh mxc.lvl / mmcx.lvl / MM1 / CN0 arbitration; maps only GR0+GR1 8 KiB + owned 4 KiB CB!)
+ *   - VIDEO_CC (0x0AAF0000) + 4 KiB GCC video branch page (0x00132000) (Sm7675VideoCc, 192 MHz initial core)
+ *   - PAS 9 firmware authentication (C:\Windows\System32\drivers\WinUkeFw\fw_video\vpu30_2v.mbn)
+ *     + tz_cp_config_vpu3 SCM (0x0C, 0x08) + Cliffs 2-pipe MMIO mmap ABI
+ *   - Mainline HFI Gen2 Core + Session state machine (num_vpp_pipe = 2, Iris33 line-buffer sizing)
+ *   - Exposes \\.\QcomIris (and legacy alias \\.\WinQcomIris) IOCTLs for WinQcomIrisMft.dll and iris_verify.exe
  */
 #include "win_hid_irq.h"
 #include "winsheng_klog.h"
 #include "win_iris_ioctl.h"
+#include "uke_arb_bridge.h"
 
 #include "QcomIrisCore.h"
 #include "QcomIrisSession.h"
@@ -23,29 +22,41 @@
 #include "QcomIrisHfi.h"
 #include "QcomIrisVpu.h"
 #include "QcomMdt.h"
-#include "QcomRpmh.h"
 #include "QcomScm.h"
-#include "Sm8550AppsSmmu.h"
-#include "Sm8550VideoCc.h"
+#include "Sm7675VideoCc.h"
 
 #define IRIS_POOL_TAG               0x53495249U /* 'IRIS' */
-#define PA_APPS_RSC                 0x17A20000ULL
-#define SZ_APPS_RSC                 0x00010000U
-#define PA_CMD_DB                   0x81C60000ULL
-#define SZ_CMD_DB                   0x00020000U
-#define PA_VIDEO_CARVEOUT           0x9BB00000ULL
-#define SZ_VIDEO_CARVEOUT           0x00700000U
+#define PA_APPS_SMMU                0x15000000ULL
+#define APPS_SMMU_WINDOW_BYTES      0x00100000U
+#define APPS_SMMU_GR_BYTES          0x00002000U
+#define APPS_SMMU_CB_BYTES          0x00001000U
+#define PA_GCC_VIDEO_PAGE           0x00132000ULL
+#define SZ_GCC_VIDEO_PAGE           0x00001000U
+#define GCC_VIDEO_PAGE_OFF          0x00032000U
+#define PA_VIDEO_CARVEOUT           0x9899C000ULL
+#define SZ_VIDEO_CARVEOUT           0x00800000U
 
-#define IRIS_MVS0_HZ                1332000000U
-#define IRIS_RSC_TCS_BASE           0x0D00U
-#define IRIS_OWNED_TCS              2U
+#define IRIS_MVS0_HZ                576000000U
+#define IRIS_NUM_VPP_PIPE           2U
+#define IRIS_SID_NS                 0x1940U
+#define IRIS_SID_NS_PXL             0x1947U
 #define IRIS_LEVEL_NOMINAL          256U
 #define IRIS_SMMU_POLL_BUDGET       1000U
 
-/* Wrapper interrupt registers (from IrisVpu.c) */
+/* Wrapper / Cliffs preset registers (from UniXNU-uke / UkeVideoProbe.cpp) */
 #define IRIS_WRAPPER_INTR_STATUS    0xB000CU
 #define IRIS_WRAPPER_INTR_MASK      0xB0010U
 #define IRIS_INTR_BITS              ((1U << 2) | (1U << 3)) /* A2HCPU | A2HWD */
+
+static const struct {
+    uint64_t physical;
+    uint32_t iova;
+    uint32_t mmap_word;
+} kCliffsDeviceRegions[3] = {
+    { 0x17421000ULL, 0xFFADE000U, 21U },
+    { 0x00508000ULL, 0xFFADF000U, 19U },
+    { 0x0AAE0000ULL, 0xFFAE0000U, 11U },
+};
 
 /* SCM constants */
 #define IRIS_SCM_SVC_BOOT           0x01U
@@ -177,8 +188,16 @@ typedef struct _IRIS_EXT {
     volatile uint8_t  *vpu_va;
     volatile uint8_t  *gcc_va;
     volatile uint8_t  *videocc_va;
-    volatile uint8_t  *smmu_va;
-    volatile uint8_t  *rsc_va;
+    volatile uint8_t  *smmu_gr_va;
+    volatile uint8_t  *smmu_cb_va;
+
+    UKE_ARB_BRIDGE     arb;
+    UKE_ARB_SMMU_GRANT smmu_grant;
+    uint32_t           smmu_extra_smr;
+    uint32_t           smmu_cb_off;
+    uint32_t           smmu_cb_idx;
+    uint32_t           smmu_asid;
+    BOOLEAN            smmu_acquired;
 
     PKINTERRUPT        irq_obj;
     KDPC               irq_dpc;
@@ -193,9 +212,8 @@ typedef struct _IRIS_EXT {
     struct qcom_iris_core      core;
     struct qcom_iris_session_ops sess_ops;
     struct qcom_iris_vpu_io    vpu_io;
-    struct sm8550_video_cc_io  cc_io;
-    struct sm8550_video_cc_state cc_state;
-    struct sm8550_apps_smmu_domain smmu_dom;
+    struct sm7675_video_cc_io  cc_io;
+    struct sm7675_video_cc_state cc_state;
     struct qcom_iris_mmu       mmu;
     ArmSmmu4KTablePages        tbl_prov;
 
@@ -203,6 +221,7 @@ typedef struct _IRIS_EXT {
     uint32_t           tbl_count;
     uint64_t           phys_limit;
     IRIS_DMA_BUF       uc_buf;
+    IRIS_DMA_BUF       fw_mmap_buf;
 
     BOOLEAN            rpmh_voted;
     uint32_t           rpmh_mask;
@@ -219,8 +238,8 @@ typedef struct _IRIS_EXT {
 } IRIS_EXT;
 
 static WINSHENG_KLOG g_IrisLog;
-static const WCHAR   g_IrisLogPath[]       = L"\\??\\C:\\Users\\Public\\winsheng_iris.log";
-static const WCHAR   g_IrisFwPath[]        = L"\\??\\C:\\Windows\\System32\\drivers\\WinShengFw\\fw_video\\vpu30_4v.mbn";
+static const WCHAR   g_IrisLogPath[]       = L"\\??\\C:\\Users\\Public\\winuke_iris.log";
+static const WCHAR   g_IrisFwPath[]        = L"\\??\\C:\\Windows\\System32\\drivers\\WinUkeFw\\fw_video\\vpu30_2v.mbn";
 static const WCHAR   g_IrisDevName[]       = L"\\Device\\QcomIris";
 static const WCHAR   g_IrisSymLink[]       = L"\\DosDevices\\QcomIris";
 static const WCHAR   g_IrisLegacySymLink[] = L"\\DosDevices\\WinQcomIris";
@@ -317,35 +336,63 @@ static uint32_t cb_vpu_rd(void *ctx, uint32_t off) { return rd32(((IRIS_EXT *)ct
 static void cb_vpu_wr(void *ctx, uint32_t off, uint32_t v) { wr32(((IRIS_EXT *)ctx)->vpu_va, off, v); }
 static void cb_delay_us(void *ctx, unsigned us) { (void)ctx; KeStallExecutionProcessor(us); }
 
-static uint32_t cb_cc_rd(void *ctx, enum sm8550_video_cc_window w, uint32_t off) {
+static uint32_t cb_cc_rd(void *ctx, enum sm7675_video_cc_window w, uint32_t off) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
-    return rd32(w == Sm8550VideoGcc ? e->gcc_va : e->videocc_va, off);
+    if (w == Sm7675VideoGcc) {
+        if (off < GCC_VIDEO_PAGE_OFF || off + 4U > GCC_VIDEO_PAGE_OFF + SZ_GCC_VIDEO_PAGE) return 0U;
+        return rd32(e->gcc_va, off - GCC_VIDEO_PAGE_OFF);
+    }
+    if (off + 4U > (uint32_t)SM7675_VIDEO_CC_SIZE) return 0U;
+    return rd32(e->videocc_va, off);
 }
-static void cb_cc_wr(void *ctx, enum sm8550_video_cc_window w, uint32_t off, uint32_t v) {
+static void cb_cc_wr(void *ctx, enum sm7675_video_cc_window w, uint32_t off, uint32_t v) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
-    wr32(w == Sm8550VideoGcc ? e->gcc_va : e->videocc_va, off, v);
+    if (w == Sm7675VideoGcc) {
+        if (off < GCC_VIDEO_PAGE_OFF || off + 4U > GCC_VIDEO_PAGE_OFF + SZ_GCC_VIDEO_PAGE) return;
+        wr32(e->gcc_va, off - GCC_VIDEO_PAGE_OFF, v);
+        return;
+    }
+    if (off + 4U > (uint32_t)SM7675_VIDEO_CC_SIZE) return;
+    wr32(e->videocc_va, off, v);
 }
 
-static uint32_t cb_smmu_rd(void *ctx, uint32_t off) { return rd32(((IRIS_EXT *)ctx)->smmu_va, off); }
-static void cb_smmu_wr(void *ctx, uint32_t off, uint32_t v) { wr32(((IRIS_EXT *)ctx)->smmu_va, off, v); }
+/* Virtualized SMMU accessor: permits ONLY GR0+GR1 (8 KiB) and the single ARB-granted 4 KiB CB page */
+static volatile uint8_t *smmu_ptr(IRIS_EXT *e, size_t at, size_t width) {
+    if (at <= (size_t)APPS_SMMU_GR_BYTES && width <= (size_t)APPS_SMMU_GR_BYTES - at) {
+        return e->smmu_gr_va + at;
+    }
+    if (e->smmu_cb_va && at >= (size_t)e->smmu_cb_off &&
+        (at - (size_t)e->smmu_cb_off) <= (size_t)APPS_SMMU_CB_BYTES &&
+        width <= (size_t)APPS_SMMU_CB_BYTES - (at - (size_t)e->smmu_cb_off)) {
+        return e->smmu_cb_va + (at - (size_t)e->smmu_cb_off);
+    }
+    return NULL;
+}
 static int cb_kit_rd32(void *ctx, size_t at, uint32_t *val) {
-    if (at + 4U > (size_t)SM8550_APPS_SMMU_SIZE) return 1;
-    *val = rd32(((IRIS_EXT *)ctx)->smmu_va, (uint32_t)at);
+    volatile uint8_t *p = smmu_ptr((IRIS_EXT *)ctx, at, 4U);
+    if (!p) return 1;
+    *val = *(volatile uint32_t *)p;
     return 0;
 }
 static int cb_kit_rd64(void *ctx, size_t at, uint64_t *val) {
-    if (at + 8U > (size_t)SM8550_APPS_SMMU_SIZE || (at & 7U)) return 1;
-    *val = *(volatile uint64_t *)(((IRIS_EXT *)ctx)->smmu_va + at);
+    if (at & 7U) return 1;
+    volatile uint8_t *p = smmu_ptr((IRIS_EXT *)ctx, at, 8U);
+    if (!p) return 1;
+    *val = *(volatile uint64_t *)p;
     return 0;
 }
 static int cb_kit_wr32(void *ctx, size_t at, uint32_t val) {
-    if (at + 4U > (size_t)SM8550_APPS_SMMU_SIZE) return 1;
-    wr32(((IRIS_EXT *)ctx)->smmu_va, (uint32_t)at, val);
+    volatile uint8_t *p = smmu_ptr((IRIS_EXT *)ctx, at, 4U);
+    if (!p) return 1;
+    *(volatile uint32_t *)p = val;
+    __asm__ volatile("dsb sy" ::: "memory");
     return 0;
 }
 static int cb_kit_wr64(void *ctx, size_t at, uint64_t val) {
-    if (at + 8U > (size_t)SM8550_APPS_SMMU_SIZE || (at & 7U)) return 1;
-    *(volatile uint64_t *)(((IRIS_EXT *)ctx)->smmu_va + at) = val;
+    if (at & 7U) return 1;
+    volatile uint8_t *p = smmu_ptr((IRIS_EXT *)ctx, at, 8U);
+    if (!p) return 1;
+    *(volatile uint64_t *)p = val;
     __asm__ volatile("dsb sy" ::: "memory");
     return 0;
 }
@@ -405,48 +452,54 @@ static void iris_dma_free(IRIS_EXT *e, IRIS_DMA_BUF *b) {
     memset(b, 0, sizeof(*b));
 }
 
-/* ---- RPMh Votes (mmcx.lvl, mxc.lvl, MM1) ---- */
+/* ---- RPMh Votes via uke-soc-arb (mmcx.lvl, mxc.lvl, MM1, CN0) ---- */
 static BOOLEAN iris_vote_rpmh(IRIS_EXT *e) {
     if (e->rpmh_voted) return TRUE;
-    uint8_t *db = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, SZ_CMD_DB, IRIS_POOL_TAG);
-    if (!db) return FALSE;
-    PHYSICAL_ADDRESS pa; pa.QuadPart = (LONGLONG)PA_CMD_DB;
-    volatile uint8_t *dbva = (volatile uint8_t *)MmMapIoSpace(pa, SZ_CMD_DB, MmNonCached);
-    if (!dbva) { ExFreePoolWithTag(db, IRIS_POOL_TAG); return FALSE; }
-    for (uint32_t i = 0; i < SZ_CMD_DB; i += 4U) {
-        uint32_t w = rd32(dbva, i);
-        db[i]=w&0xFF; db[i+1]=(w>>8)&0xFF; db[i+2]=(w>>16)&0xFF; db[i+3]=(w>>24)&0xFF;
-    }
-    MmUnmapIoSpace((PVOID)dbva, SZ_CMD_DB);
-
-    QcomRscLayout layout = qcom_rsc_layout(rd32(e->rsc_va, 0));
-    QcomRpmhResource mmcx, mxc, mm1;
-    uint32_t mmcx_lvl = 0, mxc_lvl = 0;
+    if (!e->arb.Connected || !e->arb.If.VoteArc || !e->arb.If.VoteBcm) return FALSE;
+    PVOID ctx = e->arb.If.InterfaceHeader.Context;
+    UKE_ARB_CLIENT_HANDLE ch = e->arb.ClientHandle;
     e->rpmh_mask = 0;
-    if (qcom_cmd_db_find(db, SZ_CMD_DB, "mmcx.lvl", &mmcx) == 0 &&
-        qcom_rpmh_level_index(&mmcx, IRIS_LEVEL_NOMINAL, &mmcx_lvl) == 0) e->rpmh_mask |= 1U;
-    if (qcom_cmd_db_find(db, SZ_CMD_DB, "mxc.lvl", &mxc) == 0 &&
-        qcom_rpmh_level_index(&mxc, IRIS_LEVEL_NOMINAL, &mxc_lvl) == 0) e->rpmh_mask |= 2U;
-    if (qcom_cmd_db_find(db, SZ_CMD_DB, "MM1", &mm1) == 0) e->rpmh_mask |= 4U;
-    ExFreePoolWithTag(db, IRIS_POOL_TAG);
 
-    if (e->rpmh_mask != 7U) return FALSE;
+    NTSTATUS s0 = e->arb.If.VoteArc(ctx, ch, "mmcx.lvl", IRIS_LEVEL_NOMINAL);
+    if (NT_SUCCESS(s0)) e->rpmh_mask |= 1U;
+    NTSTATUS s1 = e->arb.If.VoteArc(ctx, ch, "mxc.lvl", IRIS_LEVEL_NOMINAL);
+    if (NT_SUCCESS(s1)) e->rpmh_mask |= 2U;
+    NTSTATUS s2 = e->arb.If.VoteBcm(ctx, ch, "MM1", 0U, 1U);
+    if (NT_SUCCESS(s2)) e->rpmh_mask |= 4U;
+    NTSTATUS s3 = e->arb.If.VoteBcm(ctx, ch, "CN0", 0U, 1U);
+    if (NT_SUCCESS(s3)) e->rpmh_mask |= 8U;
 
-    uint32_t addrs[3] = { mxc.address, mmcx.address, mm1.address };
-    uint32_t vals[3]  = { mxc_lvl, mmcx_lvl, (1U << 30) | (1U << 29) | 1U };
-    for (unsigned k = 0; k < 3U; k++) {
-        QcomRpmhWrite w[16];
-        unsigned n = qcom_rpmh_active_request(&layout, IRIS_OWNED_TCS, &addrs[k], &vals[k], 1U, w, 16U);
-        for (unsigned i = 0; i < n; i++) wr32(e->rsc_va, IRIS_RSC_TCS_BASE + w[i].offset, w[i].value);
-        sleep_ms(2);
-        unsigned m = qcom_rpmh_finish(&layout, IRIS_OWNED_TCS, w, 16U);
-        for (unsigned i = 0; i < m; i++) wr32(e->rsc_va, IRIS_RSC_TCS_BASE + w[i].offset, w[i].value);
-    }
+    klog_str(&g_IrisLog, "IRIS_RPMH: mask="); klog_hex32(&g_IrisLog, e->rpmh_mask);
+    klog_str(&g_IrisLog, " s0="); klog_hex32(&g_IrisLog, (uint32_t)s0);
+    klog_str(&g_IrisLog, " s1="); klog_hex32(&g_IrisLog, (uint32_t)s1);
+    klog_str(&g_IrisLog, " s2="); klog_hex32(&g_IrisLog, (uint32_t)s2);
+    klog_str(&g_IrisLog, " s3="); klog_hex32(&g_IrisLog, (uint32_t)s3);
+    klog_nl(&g_IrisLog); klog_flush(&g_IrisLog, g_IrisLogPath);
+
+    if (e->rpmh_mask != 0x0FU) return FALSE;
     e->rpmh_voted = TRUE;
     return TRUE;
 }
 
-/* ---- Firmware Load (PAS 9 vpu30_4v.mbn + tz_cp_config_vpu3) ---- */
+static void wc_copy_safe(volatile uint8_t *dst, const uint8_t *src, size_t n) {
+    size_t i = 0;
+    if ((((uintptr_t)dst | (uintptr_t)src) & 3U) == 0U) {
+        volatile uint32_t *d32 = (volatile uint32_t *)dst;
+        const uint32_t *s32 = (const uint32_t *)src;
+        for (; i + 4U <= n; i += 4U) d32[i >> 2] = s32[i >> 2];
+    }
+    for (; i < n; i++) dst[i] = src[i];
+}
+static void wc_zero_safe(volatile uint8_t *dst, uint64_t n) {
+    uint64_t i = 0;
+    if (((uintptr_t)dst & 3U) == 0U) {
+        volatile uint32_t *d32 = (volatile uint32_t *)dst;
+        for (; i + 4ULL <= n; i += 4ULL) d32[i >> 2] = 0U;
+    }
+    for (; i < n; i++) dst[i] = 0U;
+}
+
+/* ---- Firmware Load (PAS 9 vpu30_2v.mbn + tz_cp_config_vpu3) ---- */
 typedef struct { HANDLE fh; uint64_t size; } IRIS_FW_FILE;
 static int fw_read_cb(void *ctx, uint64_t offset, void *to, size_t length) {
     IRIS_FW_FILE *f = (IRIS_FW_FILE *)ctx;
@@ -526,11 +579,11 @@ static int cb_load_firmware(void *ctx) {
         for (uint64_t done = 0; !rc && done < s->file_size;) {
             size_t n = (s->file_size - done > 262144ULL) ? 262144U : (size_t)(s->file_size - done);
             if (fw_read_cb(&fw, s->file_offset + done, bounce, n)) { rc = -5; break; }
-            for (size_t k = 0; k < n; k++) dst[done + k] = bounce[k];
+            wc_copy_safe(dst + done, bounce, n);
             done += n;
         }
         if (!rc && s->memory_size > s->file_size) {
-            for (uint64_t k = s->file_size; k < s->memory_size; k++) dst[k] = 0;
+            wc_zero_safe(dst + s->file_size, s->memory_size - s->file_size);
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -563,20 +616,40 @@ static int cb_load_firmware(void *ctx) {
     return rc;
 }
 
-static void cb_unload_firmware(void *ctx) {
-    (void)iris_scm((IRIS_EXT *)ctx, QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID, 0, 0, 0, FALSE);
+static int cb_unload_firmware(void *ctx) {
+    IRIS_SCM_RET r = iris_scm((IRIS_EXT *)ctx, QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID, 0, 0, 0, FALSE);
+    return (r.x0 == 0 && r.x1 == 0) ? 0 : -5;
 }
 static int cb_set_remote_state(void *ctx, bool resume) {
     IRIS_SCM_RET r = iris_scm((IRIS_EXT *)ctx, IRIS_SCM_SVC_BOOT, IRIS_SCM_BOOT_REMOTE_STATE, 2, resume ? 1ULL : 0ULL, 0, 0, 0, FALSE);
     return (r.x0 == 0 && r.x1 == 0) ? 0 : -5;
 }
 
-/* ---- Core Power & IRQ Callbacks ---- */
+/* ---- Core Power & Cliffs Boot Presets ---- */
+static int cb_prepare_boot(void *ctx) {
+    IRIS_EXT *e = (IRIS_EXT *)ctx;
+    if (!e->vpu_va || !e->fw_mmap_buf.iova) return -5;
+    /* Iris33 two-pipe presets and the Cliffs firmware's MMIO mmap ABI (UkeVideoProbe.cpp). */
+    wr32(e->vpu_va, 0xB0088U, rd32(e->vpu_va, 0xB0088U) & ~0x11U);
+    wr32(e->vpu_va, 0x10830U, 0x33332222U);
+    wr32(e->vpu_va, 0x10834U, 0x44444444U);
+    wr32(e->vpu_va, 0x10838U, 0x00001022U);
+    wr32(e->vpu_va, 0xA013CU, 0x99U);
+    wr32(e->vpu_va, 0x13518U, 1U);
+    wr32(e->vpu_va, 0x13508U, 3U);
+    wr32(e->vpu_va, 0x13240U, 1U);
+    wr32(e->vpu_va, 0xA0060U, e->fw_mmap_buf.iova);
+    wr32(e->vpu_va, 0xA0024U, kCliffsDeviceRegions[0].iova);
+    wr32(e->vpu_va, 0xA0028U, (uint32_t)(3U * 4096U));
+    return 0;
+}
+
 static int cb_power_on_ctrl(void *ctx) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
     if (!iris_vote_rpmh(e)) return -5;
-    if (!sm8550_video_cc_configure(&e->cc_io, &e->cc_state, IRIS_MVS0_HZ) ||
-        !sm8550_video_cc_controller_on(&e->cc_io, &e->cc_state)) {
+    if (!sm7675_video_cc_configure(&e->cc_io, &e->cc_state, IRIS_MVS0_HZ) ||
+        e->cc_state.mvs0_div != 3U ||
+        !sm7675_video_cc_controller_on(&e->cc_io, &e->cc_state)) {
         e->videocc_fail = e->cc_state.failed_step | (e->cc_state.failed_value << 8);
         return -5;
     }
@@ -584,22 +657,56 @@ static int cb_power_on_ctrl(void *ctx) {
 }
 static int cb_power_on_hw(void *ctx) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
-    if (sm8550_video_cc_hardware_on(&e->cc_io, &e->cc_state)) return 0;
+    if (sm7675_video_cc_hardware_on(&e->cc_io, &e->cc_state)) return 0;
     e->videocc_fail = e->cc_state.failed_step | (e->cc_state.failed_value << 8);
     return -5;
 }
 static int cb_set_hwmode(void *ctx) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
-    return sm8550_video_cc_hardware_mode(&e->cc_io, &e->cc_state, true) ? 0 : -5;
+    return sm7675_video_cc_hardware_mode(&e->cc_io, &e->cc_state, true) ? 0 : -5;
 }
-static void cb_power_off_hw(void *ctx) {
+static int cb_power_off_hw(void *ctx) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
-    (void)sm8550_video_cc_hardware_mode(&e->cc_io, &e->cc_state, false);
-    sm8550_video_cc_hardware_off(&e->cc_io, &e->cc_state);
+    if (!sm7675_video_cc_hardware_off(&e->cc_io, &e->cc_state)) {
+        e->videocc_fail = e->cc_state.failed_step | (e->cc_state.failed_value << 8);
+        return -5;
+    }
+    return 0;
 }
-static void cb_power_off_ctrl(void *ctx) {
+static int cb_power_off_ctrl(void *ctx) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
-    sm8550_video_cc_controller_off(&e->cc_io, &e->cc_state);
+    if (!e->cc_state.controller_on) return 0;
+    /* Exact SM7675 OEM controller power-off sequence (UkeVideoProbe.cpp). */
+    const uint32_t lpi = 0xB0054U, lpi_status = 0xB0058U;
+    const uint32_t noc_clock = 0xE0020U, noc_reset = 0xE0018U, spare = 0xE0028U;
+    wr32(e->vpu_va, lpi, 0U);
+    for (unsigned i = 0; rd32(e->vpu_va, lpi_status) != 0U; ++i) {
+        if (i == 10U) return -5;
+        KeStallExecutionProcessor(200U);
+    }
+    wr32(e->vpu_va, 0xC0014U, 3U);
+    wr32(e->vpu_va, 0xC0018U, 1U);
+    wr32(e->vpu_va, 0xC0018U, 0U);
+    wr32(e->vpu_va, 0xC0014U, 0U);
+    if (!sm7675_video_cc_reset_controller(&e->cc_io)) return -5;
+    wr32(e->vpu_va, noc_clock, rd32(e->vpu_va, noc_clock) | 1U);
+    wr32(e->vpu_va, noc_reset, rd32(e->vpu_va, noc_reset) | 1U);
+    for (unsigned i = 0; (rd32(e->vpu_va, spare) & 1U) != 0U; ++i) {
+        if (i == 50U) return -5;
+        sleep_ms(1U);
+    }
+    wr32(e->vpu_va, spare, rd32(e->vpu_va, spare) | 2U);
+    if (!sm7675_video_cc_xo_reset(&e->cc_io, true)) return -5;
+    wr32(e->vpu_va, noc_reset, rd32(e->vpu_va, noc_reset) & ~1U);
+    KeStallExecutionProcessor(100U);
+    if (!sm7675_video_cc_xo_reset(&e->cc_io, false)) return -5;
+    wr32(e->vpu_va, spare, rd32(e->vpu_va, spare) & ~2U);
+    wr32(e->vpu_va, noc_clock, rd32(e->vpu_va, noc_clock) & ~1U);
+    if (!sm7675_video_cc_controller_off(&e->cc_io, &e->cc_state)) {
+        e->videocc_fail = e->cc_state.failed_step | (e->cc_state.failed_value << 8);
+        return -5;
+    }
+    return 0;
 }
 
 static void iris_irq_unmask_hw(IRIS_EXT *e) {
@@ -646,7 +753,7 @@ static const struct qcom_iris_core_ops g_CoreOps = {
     cb_power_on_ctrl, cb_power_on_hw, cb_set_hwmode, cb_power_off_hw, cb_power_off_ctrl,
     cb_load_firmware, cb_unload_firmware, cb_set_remote_state,
     cb_enable_irq, cb_disable_irq, cb_wait_init, cb_signal_init,
-    cb_sched_nop, cb_sched_nop, cb_now_ms, cb_log_fw
+    cb_sched_nop, cb_sched_nop, cb_now_ms, cb_log_fw, cb_prepare_boot
 };
 
 /* ---- Interrupt ISR / DPC / Worker Thread (ZERO polling!) ---- */
@@ -906,8 +1013,8 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
         r->abi_version       = WIN_IRIS_ABI_VERSION;
         r->core_state        = (uint32_t)e->core.state;
         r->codec_mask        = WIN_IRIS_CODEC_MASK_ALL;
-        r->smmu_bank         = e->smmu_dom.bank;
-        r->smmu_asid         = e->smmu_dom.asid;
+        r->smmu_bank         = e->smmu_cb_idx;
+        r->smmu_asid         = e->smmu_asid;
         r->output_bits       = e->mmu.arena.config.output_bits;
         r->irq_count         = e->irq_count;
         r->irq_thread_passes = e->irq_passes;
@@ -951,7 +1058,7 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
 
                 uint32_t sid = qcom_iris_core_session_id(&e->core);
                 qcom_iris_session_init(&us->sess, &e->sess_ops, &e->core.header_id, &e->core.packet_id,
-                                       sid, false, (enum qcom_iris_codec)req.codec, 4U);
+                                       sid, false, (enum qcom_iris_codec)req.codec, IRIS_NUM_VPP_PIPE);
                 e->sessions[slot] = us;
                 rc = qcom_iris_core_add_session(&e->core, &us->sess);
                 if (rc == 0) rc = qcom_iris_session_open(&us->sess);
@@ -1156,7 +1263,7 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
 
                 uint32_t sid = qcom_iris_core_session_id(&e->core);
                 qcom_iris_session_init(&us->sess, &e->sess_ops, &e->core.header_id, &e->core.packet_id,
-                                       sid, true, (enum qcom_iris_codec)req.codec, 4U);
+                                       sid, true, (enum qcom_iris_codec)req.codec, IRIS_NUM_VPP_PIPE);
                 e->sessions[slot] = us;
                 rc = qcom_iris_core_add_session(&e->core, &us->sess);
                 if (rc == 0) rc = qcom_iris_session_open(&us->sess);
@@ -1398,32 +1505,41 @@ static void iris_cleanup_hw(IRIS_EXT *e) {
     }
     for (uint32_t i = 0; i < MAX_SESSIONS; i++) iris_destroy_session(e, i);
     if (e->core.state == QcomIrisCoreInit) {
-        qcom_iris_core_deinit(&e->core);
+        (void)qcom_iris_core_deinit(&e->core);
     }
     if (e->irq_obj) {
         IO_DISCONNECT_INTERRUPT_PARAMETERS d = { CONNECT_FULLY_SPECIFIED, { e->irq_obj } };
         IoDisconnectInterruptEx(&d);
         e->irq_obj = NULL;
     }
+    iris_dma_free(e, &e->fw_mmap_buf);
     iris_dma_free(e, &e->uc_buf);
-    if (e->smmu_va && e->smmu_dom.routed) {
-        const struct sm8550_apps_smmu_io sio = { e, cb_smmu_rd, cb_smmu_wr };
-        sm8550_apps_smmu_unroute(&sio, &e->smmu_dom);
+    for (unsigned i = 0; i < 3U; i++) {
+        (void)qcom_iris_mmu_unmap(&e->mmu, kCliffsDeviceRegions[i].iova, 4096U);
     }
+    if (e->mmu.programmed) {
+        (void)qcom_iris_mmu_disable(&e->mmu);
+    }
+    if (e->smmu_acquired && e->arb.Connected && e->arb.If.SmmuRelease) {
+        (void)e->arb.If.SmmuRelease(e->arb.If.InterfaceHeader.Context, e->arb.ClientHandle,
+                                    e->smmu_grant.Handle, TRUE, 0ULL);
+        e->smmu_acquired = FALSE;
+    }
+    UkeArbBridgeDisconnect(&e->arb, TRUE);
     for (uint32_t i = 0; i < e->tbl_count; i++) {
         if (e->tbl_pages[i].va) MmFreeContiguousMemorySpecifyCache((PVOID)e->tbl_pages[i].va, 4096U, MmCached);
     }
     e->tbl_count = 0;
     if (e->vpu_va)     { MmUnmapIoSpace((PVOID)e->vpu_va, QCOM_IRIS_SIZE); e->vpu_va = NULL; }
-    if (e->gcc_va)     { MmUnmapIoSpace((PVOID)e->gcc_va, SM8550_GCC_SIZE); e->gcc_va = NULL; }
-    if (e->videocc_va) { MmUnmapIoSpace((PVOID)e->videocc_va, SM8550_VIDEO_CC_SIZE); e->videocc_va = NULL; }
-    if (e->smmu_va)    { MmUnmapIoSpace((PVOID)e->smmu_va, SM8550_APPS_SMMU_SIZE); e->smmu_va = NULL; }
-    if (e->rsc_va)     { MmUnmapIoSpace((PVOID)e->rsc_va, SZ_APPS_RSC); e->rsc_va = NULL; }
+    if (e->gcc_va)     { MmUnmapIoSpace((PVOID)e->gcc_va, SZ_GCC_VIDEO_PAGE); e->gcc_va = NULL; }
+    if (e->videocc_va) { MmUnmapIoSpace((PVOID)e->videocc_va, SM7675_VIDEO_CC_SIZE); e->videocc_va = NULL; }
+    if (e->smmu_cb_va) { MmUnmapIoSpace((PVOID)e->smmu_cb_va, APPS_SMMU_CB_BYTES); e->smmu_cb_va = NULL; }
+    if (e->smmu_gr_va) { MmUnmapIoSpace((PVOID)e->smmu_gr_va, APPS_SMMU_GR_BYTES); e->smmu_gr_va = NULL; }
 }
 
 static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     klog_reset(&g_IrisLog);
-    klog_str(&g_IrisLog, "=== QcomIris v2.0.0.0 (SM8550 Iris v3 Hardware Video Decoder & Encoder) ===\r\n");
+    klog_str(&g_IrisLog, "=== QcomIris v2.3.0-uke (SM7675 Iris v3 / vpu30_2v Hardware Video Codec) ===\r\n");
 
     e->sess_ops.context         = e;
     e->sess_ops.send            = sess_send_cb;
@@ -1436,14 +1552,22 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     e->sess_ops.settings_change = sess_sc_cb;
     e->sess_ops.failed          = sess_failed_cb;
 
+    NTSTATUS arb_st = UkeArbBridgeConnect(&e->arb, 3000U);
+    klog_str(&g_IrisLog, "IRIS_ARB_CONNECT: st="); klog_hex32(&g_IrisLog, (uint32_t)arb_st);
+    klog_str(&g_IrisLog, " ch="); klog_u32(&g_IrisLog, e->arb.ClientHandle);
+    klog_nl(&g_IrisLog);
+    if (!NT_SUCCESS(arb_st)) {
+        klog_flush(&g_IrisLog, g_IrisLogPath);
+        return STATUS_SUCCESS;
+    }
+
     PHYSICAL_ADDRESS pa;
     pa.QuadPart = (LONGLONG)QCOM_IRIS_BASE;        e->vpu_va     = (volatile uint8_t *)MmMapIoSpace(pa, QCOM_IRIS_SIZE, MmNonCached);
-    pa.QuadPart = (LONGLONG)SM8550_GCC_BASE;       e->gcc_va     = (volatile uint8_t *)MmMapIoSpace(pa, SM8550_GCC_SIZE, MmNonCached);
-    pa.QuadPart = (LONGLONG)SM8550_VIDEO_CC_BASE;  e->videocc_va = (volatile uint8_t *)MmMapIoSpace(pa, SM8550_VIDEO_CC_SIZE, MmNonCached);
-    pa.QuadPart = (LONGLONG)SM8550_APPS_SMMU_BASE; e->smmu_va    = (volatile uint8_t *)MmMapIoSpace(pa, SM8550_APPS_SMMU_SIZE, MmNonCached);
-    pa.QuadPart = (LONGLONG)PA_APPS_RSC;           e->rsc_va     = (volatile uint8_t *)MmMapIoSpace(pa, SZ_APPS_RSC, MmNonCached);
+    pa.QuadPart = (LONGLONG)PA_GCC_VIDEO_PAGE;     e->gcc_va     = (volatile uint8_t *)MmMapIoSpace(pa, SZ_GCC_VIDEO_PAGE, MmNonCached);
+    pa.QuadPart = (LONGLONG)SM7675_VIDEO_CC_BASE;  e->videocc_va = (volatile uint8_t *)MmMapIoSpace(pa, SM7675_VIDEO_CC_SIZE, MmNonCached);
+    pa.QuadPart = (LONGLONG)PA_APPS_SMMU;          e->smmu_gr_va = (volatile uint8_t *)MmMapIoSpace(pa, APPS_SMMU_GR_BYTES, MmNonCached);
 
-    if (!e->vpu_va || !e->gcc_va || !e->videocc_va || !e->smmu_va || !e->rsc_va) {
+    if (!e->vpu_va || !e->gcc_va || !e->videocc_va || !e->smmu_gr_va) {
         klog_str(&g_IrisLog, "IRIS_START: MMIO map failed\r\n"); klog_flush(&g_IrisLog, g_IrisLogPath);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1451,15 +1575,49 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     e->vpu_io.context = e; e->vpu_io.read = cb_vpu_rd; e->vpu_io.write = cb_vpu_wr; e->vpu_io.delay_us = cb_delay_us;
     e->cc_io.context  = e; e->cc_io.read  = cb_cc_rd;  e->cc_io.write  = cb_cc_wr;  e->cc_io.delay_us  = cb_delay_us;
 
-    /* Setup SM8550 Apps SMMU 4K Stage-1 domain for SIDs 0x1940 & 0x1947 */
-    static const uint16_t kSids[2] = { 0x1940U, 0x1947U };
-    const struct sm8550_apps_smmu_io sio = { e, cb_smmu_rd, cb_smmu_wr };
-    int rc = sm8550_apps_smmu_pick(&sio, kSids, 2U, &e->smmu_dom);
+    /* Acquire an isolated Apps SMMU 4K Stage-1 Context Bank + SIDs 0x1940 & 0x1947 from uke-soc-arb.sys */
+    UKE_ARB_SMMU_REQ smmu_req;
+    memset(&smmu_req, 0, sizeof(smmu_req));
+    smmu_req.Sid                = IRIS_SID_NS;
+    smmu_req.SidMask            = 0U;
+    smmu_req.TransMode          = UKE_SMMU_MODE_STAGE1_LPAE;
+    smmu_req.IovaBase           = QCOM_IRIS_IOVA_BASE;
+    smmu_req.IovaSize           = (uint64_t)(QCOM_IRIS_IOVA_END - QCOM_IRIS_IOVA_BASE);
+    smmu_req.CbarAttr           = 0x0001F300U; /* Stage 1 translate, Stage 2 bypass */
+    smmu_req.MairAttr           = 0x0000FF44U;
+    smmu_req.TlbDomain          = 3U;
+    smmu_req.AllowShare         = 0U;
+    smmu_req.PreferCbHint       = 0xFFU;
+    smmu_req.AllowReuseExisting = 0U;
+
+    int rc = 0;
+    NTSTATUS sst = e->arb.If.SmmuAcquire(e->arb.If.InterfaceHeader.Context, e->arb.ClientHandle,
+                                         &smmu_req, &e->smmu_grant);
+    if (!NT_SUCCESS(sst)) rc = -16;
+    if (rc == 0) {
+        e->smmu_acquired = TRUE;
+        sst = e->arb.If.SmmuBindExtraSid(e->arb.If.InterfaceHeader.Context, e->arb.ClientHandle,
+                                         e->smmu_grant.Handle, IRIS_SID_NS_PXL, 0U, &e->smmu_extra_smr);
+        if (!NT_SUCCESS(sst)) rc = -17;
+    }
+    if (rc == 0) {
+        pa.QuadPart = (LONGLONG)e->smmu_grant.CbPhysBase;
+        e->smmu_cb_va = (volatile uint8_t *)MmMapIoSpace(pa, APPS_SMMU_CB_BYTES, MmNonCached);
+        if (!e->smmu_cb_va) rc = -12;
+    }
     if (rc == 0) {
         static const uint8_t oas[6] = { 32, 36, 40, 42, 44, 48 };
-        unsigned code = (e->smmu_dom.id2 >> 4) & 0xFU;
+        uint32_t id1 = rd32(e->smmu_gr_va, 0x24U);
+        uint32_t id2 = rd32(e->smmu_gr_va, 0x28U);
+        uint32_t stride = (id1 >> 31) ? 0x10000U : 0x1000U;
+        uint32_t pages  = 1U << (((id1 >> 28) & 7U) + 1U);
+        e->smmu_cb_idx  = e->smmu_grant.CbIdx;
+        e->smmu_cb_off  = (pages + e->smmu_cb_idx) * stride;
+        e->smmu_asid    = 0x80U + (e->smmu_cb_idx & 0x3FU);
+
+        unsigned code = (id2 >> 4) & 0xFU;
         unsigned out_bits = (code < 6U) ? oas[code] : 0U;
-        if (out_bits == 0U) rc = -95;
+        if (out_bits == 0U || stride != APPS_SMMU_CB_BYTES) rc = -95;
         else {
             e->phys_limit = 1ULL << out_bits;
             e->tbl_prov.cookie = e;
@@ -1469,26 +1627,45 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
             const struct qcom_iris_mmu_memory mem = { e, cb_host_alloc, cb_host_free };
             const ArmSmmu4KLiveVisibility vis = { e, tbl_publish };
             rc = qcom_iris_mmu_prepare(&e->mmu, &mem, &e->tbl_prov, &vis, out_bits);
-            const ArmSmmu4KIo kit = { e, (size_t)SM8550_APPS_SMMU_SIZE, cb_kit_rd32, cb_kit_rd64, cb_kit_wr32, cb_kit_wr64, cb_kit_barrier };
-            if (rc == 0) rc = qcom_iris_mmu_program(&e->mmu, &kit, e->smmu_dom.bank, e->smmu_dom.asid, IRIS_SMMU_POLL_BUDGET);
-            if (rc == 0) rc = sm8550_apps_smmu_route(&sio, &e->smmu_dom);
+            const ArmSmmu4KIo kit = { e, (size_t)APPS_SMMU_WINDOW_BYTES, cb_kit_rd32, cb_kit_rd64, cb_kit_wr32, cb_kit_wr64, cb_kit_barrier };
+            if (rc == 0) rc = qcom_iris_mmu_program(&e->mmu, &kit, e->smmu_cb_idx, e->smmu_asid, IRIS_SMMU_POLL_BUDGET);
+            if (rc == 0) {
+                /* UkeVideoProbe.cpp L719-721: set ACTLR = 0x103 and verify readback */
+                wr32(e->smmu_cb_va, 0x04U, 0x103U);
+                if (rd32(e->smmu_cb_va, 0x04U) != 0x103U) rc = -5;
+            }
+            for (unsigned i = 0; rc == 0 && i < 3U; i++) {
+                rc = qcom_iris_mmu_map_device(&e->mmu, kCliffsDeviceRegions[i].iova,
+                                              kCliffsDeviceRegions[i].physical);
+            }
         }
     }
     klog_str(&g_IrisLog, "IRIS_SMMU: rc="); klog_hex32(&g_IrisLog, (uint32_t)rc);
-    klog_str(&g_IrisLog, " bank="); klog_u32(&g_IrisLog, e->smmu_dom.bank);
-    klog_str(&g_IrisLog, " asid="); klog_u32(&g_IrisLog, e->smmu_dom.asid);
+    klog_str(&g_IrisLog, " bank="); klog_u32(&g_IrisLog, e->smmu_cb_idx);
+    klog_str(&g_IrisLog, " smr0="); klog_u32(&g_IrisLog, e->smmu_grant.SmrIdx);
+    klog_str(&g_IrisLog, " smr1="); klog_u32(&g_IrisLog, e->smmu_extra_smr);
+    klog_str(&g_IrisLog, " asid="); klog_u32(&g_IrisLog, e->smmu_asid);
     klog_str(&g_IrisLog, " out_bits="); klog_u32(&g_IrisLog, e->mmu.arena.config.output_bits);
+    klog_str(&g_IrisLog, " sst="); klog_hex32(&g_IrisLog, (uint32_t)sst);
     klog_nl(&g_IrisLog);
     if (rc != 0) { klog_flush(&g_IrisLog, g_IrisLogPath); return STATUS_SUCCESS; }
 
-    /* Allocate 1 MiB-aligned UC Queue + SFR region */
+    /* Allocate 1 MiB-aligned UC Queue + SFR region, plus 4 KiB Cliffs firmware mmap descriptor page */
     uint32_t uc_sz = qcom_iris_uc_region_size();
     rc = iris_dma_alloc(e, uc_sz, (1U << 20), &e->uc_buf);
+    if (rc == 0) rc = iris_dma_alloc(e, 4096U, 4096U, &e->fw_mmap_buf);
     if (rc != 0) {
         klog_str(&g_IrisLog, "IRIS_UC: alloc failed rc="); klog_hex32(&g_IrisLog, (uint32_t)rc);
         klog_nl(&g_IrisLog); klog_flush(&g_IrisLog, g_IrisLogPath);
         return STATUS_SUCCESS;
     }
+    uint32_t *fw_mmap = (uint32_t *)e->fw_mmap_buf.va;
+    fw_mmap[0] = 1U;
+    for (unsigned i = 0; i < 3U; i++) {
+        fw_mmap[kCliffsDeviceRegions[i].mmap_word]      = kCliffsDeviceRegions[i].iova;
+        fw_mmap[kCliffsDeviceRegions[i].mmap_word + 1U] = 4096U;
+    }
+    clean_to_poc(fw_mmap, 4096U);
 
     static struct qcom_iris_core_ops ops_inst;
     ops_inst = g_CoreOps;
@@ -1497,7 +1674,7 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     struct qcom_iris_queues queues = { base, e->uc_buf.iova };
     qcom_iris_core_setup(&e->core, &ops_inst, &e->vpu_io, &queues,
                          (volatile uint32_t *)(base + QCOM_IRIS_QUEUE_BYTES),
-                         e->uc_buf.iova + (uint32_t)QCOM_IRIS_QUEUE_BYTES, 4U);
+                         e->uc_buf.iova + (uint32_t)QCOM_IRIS_QUEUE_BYTES, IRIS_NUM_VPP_PIPE);
 
     /* Connect GIC_SPI 174 (GSIV 0xCE) from Translated resources */
     KeInitializeDpc(&e->irq_dpc, IrisIrqDpc, e);
