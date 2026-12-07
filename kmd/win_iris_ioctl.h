@@ -48,9 +48,13 @@
 #define IRIS_ENC_CFG_PREPEND_SPSPPS     (1U << 0)
 #define IRIS_ENC_CFG_P010               (1U << 1)
 
+/* Flags for IOCTL_IRIS_OPEN_SESSION (WIN_IRIS_OPEN_REQ.flags, 100% ABI backward-compatible) */
+#define WIN_IRIS_OPEN_FLAG_DECODE_ORDER     (1U << 0) /* HFI_PROP_DECODE_ORDER_OUTPUT=1 (immediate decode-order output for D3D11VA) */
+
 /* Flags & status values for IOCTL_IRIS_DECODE_FRAME (100% ABI backward-compatible) */
 #define IRIS_DECODE_FLAG_DRAIN              (1U << 0)
 #define IRIS_DECODE_FLAG_NEED_MORE_INPUT    (1U << 1)
+#define IRIS_DECODE_FLAG_NONBLOCK           (1U << 2) /* Instant non-blocking FIFO pull when in_bytes == 0 */
 #define IRIS_DECODE_STATUS_OK               0
 #define IRIS_DECODE_STATUS_NEED_MORE_INPUT  1
 

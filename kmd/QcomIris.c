@@ -184,6 +184,7 @@ typedef struct _IRIS_USER_SESSION {
     BOOLEAN                   in_use;
     BOOLEAN                   is_encoder;
     BOOLEAN                   enc_started;
+    BOOLEAN                   decode_order;
     struct qcom_iris_session  sess;
     KEVENT                    ev_resp;
     KEVENT                    ev_frame;
@@ -1290,6 +1291,10 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                 rc = qcom_iris_core_add_session(&e->core, &us->sess);
                 if (rc == 0) rc = qcom_iris_session_open(&us->sess);
                 if (rc == 0) rc = qcom_iris_decoder_set_format(&us->sess, req.coded_width, req.coded_height);
+                if (rc == 0 && (req.flags & WIN_IRIS_OPEN_FLAG_DECODE_ORDER)) {
+                    rc = qcom_iris_session_set_cap(&us->sess, QcomIrisCapOutputOrder, 1);
+                    if (rc == 0) us->decode_order = TRUE;
+                }
                 if (rc == 0) rc = qcom_iris_decoder_start_input(&us->sess);
                 if (rc == 0) rc = iris_dma_alloc(e, 1024U * 1024U, 4096U, &us->in_bufs[0]);
                 if (rc != 0) {
@@ -1298,6 +1303,12 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                     resp->session_handle = slot + 1U;
                     resp->output_width   = us->sess.dst_stride;
                     resp->output_height  = us->sess.dst_height;
+                    klog_str(&g_IrisLog, "IRIS_OPEN: slot="); klog_u32(&g_IrisLog, slot + 1U);
+                    klog_str(&g_IrisLog, " codec="); klog_u32(&g_IrisLog, req.codec);
+                    klog_str(&g_IrisLog, " "); klog_u32(&g_IrisLog, req.coded_width);
+                    klog_str(&g_IrisLog, "x"); klog_u32(&g_IrisLog, req.coded_height);
+                    klog_str(&g_IrisLog, " dec_order="); klog_u32(&g_IrisLog, us->decode_order ? 1U : 0U);
+                    klog_nl(&g_IrisLog); klog_flush(&g_IrisLog, g_IrisLogPath);
                 }
             }
         }
@@ -1395,13 +1406,14 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
          * - Up to 1500 ms for explicit single-shot drain or initial/DRC startup
          */
         uint64_t start_ms = now_ms_host();
-        uint64_t wait_ms = 40ULL;
-        if (us_fifo_count(us) > 0U)                 wait_ms = 0ULL;
-        else if (req.flags & IRIS_DECODE_FLAG_DRAIN) wait_ms = 1500ULL;
-        else if (us->draining)                       wait_ms = 250ULL;
-        else if (us->drc_pending)                    wait_ms = 1000ULL;
-        else if (!us->out_started)                   wait_ms = 400ULL;
-        else if (req.in_bytes == 0U)                 wait_ms = 25ULL;
+        uint64_t wait_ms = us->decode_order ? 80ULL : 40ULL;
+        if (us_fifo_count(us) > 0U)                                        wait_ms = 0ULL;
+        else if ((req.flags & IRIS_DECODE_FLAG_NONBLOCK) && req.in_bytes == 0U) wait_ms = 0ULL;
+        else if (req.flags & IRIS_DECODE_FLAG_DRAIN)                       wait_ms = 1500ULL;
+        else if (us->draining)                                             wait_ms = 250ULL;
+        else if (us->drc_pending)                                          wait_ms = 1000ULL;
+        else if (!us->out_started)                                         wait_ms = 400ULL;
+        else if (req.in_bytes == 0U)                                       wait_ms = 25ULL;
         uint64_t deadline = start_ms + wait_ms;
 
         while (rc == 0 && us_fifo_count(us) == 0U && !us->failed_flag) {
@@ -1880,7 +1892,7 @@ static void iris_cleanup_hw(IRIS_EXT *e) {
 
 static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     klog_reset(&g_IrisLog);
-    klog_str(&g_IrisLog, "=== QcomIris v2.4.0.0 (SM8550 Iris v3 Hardware Video Decoder & Encoder) ===\r\n");
+    klog_str(&g_IrisLog, "=== QcomIris v2.5.0.0 (SM8550 Iris v3 Hardware Video Decoder & Encoder) ===\r\n");
 
     e->sess_ops.context         = e;
     e->sess_ops.send            = sess_send_cb;
