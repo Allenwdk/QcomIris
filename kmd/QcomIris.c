@@ -167,6 +167,30 @@ static uint64_t now_ms_host(void) {
     return ((uint64_t)ctr.QuadPart * 1000ULL) / (uint64_t)freq.QuadPart;
 }
 
+/* Detect standalone VP9 invisible (show_frame == 0) alt-ref frames (excluding superframes).
+ * VP9 alt-ref frames decode into Iris internal DPB without producing a display FBD; returning
+ * immediately after queueing them prevents an 80 ms stall on every alt-ref (3-6x/sec at 4K60). */
+static BOOLEAN iris_vp9_is_invisible_frame(const uint8_t *b, uint32_t len) {
+    if (!b || len < 1U) return FALSE;
+    /* Check VP9 superframe footer: if present, the superframe ends with a visible frame */
+    if (len >= 2U && (b[len - 1U] & 0xE0U) == 0xC0U) {
+        uint32_t marker = b[len - 1U];
+        uint32_t bytes_per_sz = ((marker >> 3) & 3U) + 1U;
+        uint32_t n_frames = (marker & 7U) + 1U;
+        uint32_t idx_sz = 2U + n_frames * bytes_per_sz;
+        if (idx_sz <= len && b[len - idx_sz] == marker) {
+            return FALSE;
+        }
+    }
+    uint32_t b0 = b[0];
+    if ((b0 >> 6) != 2U) return FALSE; /* frame_marker must be 0b10 */
+    uint32_t profile = ((b0 >> 5) & 1U) | (((b0 >> 4) & 1U) << 1);
+    uint32_t show_existing = (profile == 3U) ? ((b0 >> 2) & 1U) : ((b0 >> 3) & 1U);
+    if (show_existing != 0U) return FALSE; /* show_existing_frame emits a visible frame */
+    uint32_t show_frame = (profile == 3U) ? (b0 & 1U) : ((b0 >> 1) & 1U);
+    return (show_frame == 0U) ? TRUE : FALSE;
+}
+
 /* ---- SMMU Table Pages & DMA Buffer Tracking ---- */
 typedef struct _IRIS_TABLE_PAGE {
     uint64_t phys;
@@ -217,6 +241,7 @@ typedef struct _IRIS_USER_SESSION {
     BOOLEAN                   out_buf_held_by_gpu[MAX_OUTPUT_BUFS];
     uint32_t                  out_buf_count;
     uint32_t                  out_buf_size;
+    uint32_t                  zero_out_seq;
 } IRIS_USER_SESSION;
 
 typedef struct _IRIS_EXT {
@@ -1114,7 +1139,10 @@ static void sess_out_done_cb(void *ctx, struct qcom_iris_session *s, const struc
                     us->out_buf_in_hw[f->index] = TRUE;
             }
         } else {
-            /* 0-byte buffer (EOS / PSC_LAST / error): re-queue only if streaming normally */
+            /* 0-byte buffer (invisible alt-ref / EOS / PSC_LAST / skip): re-queue only if streaming normally */
+            if (!(f->hfi_flags & (HFI_BUF_FW_FLAG_PSC_LAST | HFI_BUF_FW_FLAG_LAST))) {
+                us->zero_out_seq++;
+            }
             if (!us->drc_pending && !(f->hfi_flags & (HFI_BUF_FW_FLAG_PSC_LAST | HFI_BUF_FW_FLAG_LAST)) &&
                 f->index < us->out_buf_count && us->out_bufs[f->index].mapped &&
                 s->state == QcomIrisStreaming) {
@@ -1523,10 +1551,15 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
          * - 40 ms bounded wait in steady-state streaming (avoids 1500 ms stall on B-frames/headers)
          * - Up to 1500 ms for explicit single-shot drain or initial/DRC startup
          */
+        BOOLEAN vp9_invis = (us->out_started && !us->drc_pending && !us->draining &&
+                             us->sess.codec == QcomIrisCodecVp9 && queued_in && req.in_bytes > 0U &&
+                             iris_vp9_is_invisible_frame((const uint8_t *)buf + sizeof(WIN_IRIS_DECODE_REQ), req.in_bytes));
+        uint32_t start_zero_seq = us->zero_out_seq;
         uint64_t start_ms = now_ms_host();
         uint64_t wait_ms = us->decode_order ? 80ULL : 40ULL;
         if (us_fifo_count(us) > 0U)                                        wait_ms = 0ULL;
-        else if ((req.flags & IRIS_DECODE_FLAG_NONBLOCK) && req.in_bytes == 0U) wait_ms = 0ULL;
+        else if (req.flags & IRIS_DECODE_FLAG_NONBLOCK)                    wait_ms = 0ULL;
+        else if (vp9_invis)                                                wait_ms = 0ULL;
         else if (req.flags & IRIS_DECODE_FLAG_DRAIN)                       wait_ms = 1500ULL;
         else if (us->draining)                                             wait_ms = 250ULL;
         else if (us->drc_pending)                                          wait_ms = 1000ULL;
@@ -1552,6 +1585,9 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                 continue;
             }
             if (us->draining && (us->drain_last_seen || (us->sess.sub_state & QcomIrisSubDrainLast))) {
+                break;
+            }
+            if (us->out_started && !us->drc_pending && !us->draining && us->zero_out_seq != start_zero_seq) {
                 break;
             }
             uint64_t now = now_ms_host();
@@ -1831,6 +1867,10 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                 }
             }
         }
+        BOOLEAN vp9_invis = (us->out_started && !us->drc_pending && !us->draining &&
+                             us->sess.codec == QcomIrisCodecVp9 && queued_in && req.in_bytes > 0U &&
+                             iris_vp9_is_invisible_frame((const uint8_t *)buf + sizeof(WIN_IRIS_DECODE_ZC_REQ), req.in_bytes));
+        uint32_t start_zero_seq = us->zero_out_seq;
         memset(resp, 0, sizeof(*resp));
 
         if (rc == 0 && (req.flags & IRIS_DECODE_FLAG_DRAIN)) {
@@ -1839,11 +1879,13 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
             (void)qcom_iris_decoder_drain(&us->sess);
         }
 
-        /* 3. Bounded interrupt-driven wait (ZERO polling; exits immediately on NEED_BUFS!) */
+        /* 3. Bounded interrupt-driven wait (ZERO polling; exits immediately on NEED_BUFS,
+         *    VP9 invisible alt-ref frames, and 0-byte FBD skips!) */
         uint64_t start_ms = now_ms_host();
         uint64_t wait_ms = us->decode_order ? 80ULL : 40ULL;
         if (us_fifo_count(us) > 0U)                                            wait_ms = 0ULL;
-        else if ((req.flags & IRIS_DECODE_FLAG_NONBLOCK) && req.in_bytes == 0U) wait_ms = 0ULL;
+        else if (req.flags & IRIS_DECODE_FLAG_NONBLOCK)                        wait_ms = 0ULL;
+        else if (vp9_invis)                                                    wait_ms = 0ULL;
         else if (req.flags & IRIS_DECODE_FLAG_DRAIN)                           wait_ms = 1500ULL;
         else if (us->draining)                                                 wait_ms = 250ULL;
         else if (us->drc_pending)                                              wait_ms = 1000ULL;
@@ -1862,6 +1904,9 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                 break;
             }
             if (us->draining && (us->drain_last_seen || (us->sess.sub_state & QcomIrisSubDrainLast))) {
+                break;
+            }
+            if (us->out_started && !us->drc_pending && !us->draining && us->zero_out_seq != start_zero_seq) {
                 break;
             }
             uint64_t now = now_ms_host();
@@ -2311,7 +2356,7 @@ static void iris_cleanup_hw(IRIS_EXT *e) {
 
 static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     klog_reset(&g_IrisLog);
-    klog_str(&g_IrisLog, "=== QcomIris v2.6.0.0 (SM8550 Iris v3 Hardware Video Decoder & Encoder) ===\r\n");
+    klog_str(&g_IrisLog, "=== QcomIris v2.6.1.0 (SM8550 Iris v3 Hardware Video Decoder & Encoder) ===\r\n");
 
     e->sess_ops.context         = e;
     e->sess_ops.send            = sess_send_cb;
