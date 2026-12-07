@@ -1971,14 +1971,14 @@ static void iris_cleanup_hw(IRIS_EXT *e) {
     __atomic_store_n(&e->stop_req, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&e->recovery_armed, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&e->suspend_armed, 0, __ATOMIC_RELEASE);
-    KeSetEvent(&e->irq_evt, IO_NO_INCREMENT, FALSE);
-    KeSetEvent(&e->pm_evt, IO_NO_INCREMENT, FALSE);
     if (e->pm_thread) {
+        KeSetEvent(&e->pm_evt, IO_NO_INCREMENT, FALSE);
         KeWaitForSingleObject(e->pm_thread, Executive, KernelMode, FALSE, NULL);
         ObfDereferenceObject(e->pm_thread);
         e->pm_thread = NULL;
     }
     if (e->irq_thread) {
+        KeSetEvent(&e->irq_evt, IO_NO_INCREMENT, FALSE);
         KeWaitForSingleObject(e->irq_thread, Executive, KernelMode, FALSE, NULL);
         ObfDereferenceObject(e->irq_thread);
         e->irq_thread = NULL;
@@ -1994,10 +1994,10 @@ static void iris_cleanup_hw(IRIS_EXT *e) {
     }
     iris_dma_free(e, &e->fw_mmap_buf);
     iris_dma_free(e, &e->uc_buf);
-    for (unsigned i = 0; i < 3U; i++) {
-        (void)qcom_iris_mmu_unmap(&e->mmu, kCliffsDeviceRegions[i].iova, 4096U);
-    }
     if (e->mmu.programmed) {
+        for (unsigned i = 0; i < 3U; i++) {
+            (void)qcom_iris_mmu_unmap(&e->mmu, kCliffsDeviceRegions[i].iova, 4096U);
+        }
         (void)qcom_iris_mmu_disable(&e->mmu);
     }
     if (e->smmu_acquired && e->arb.Connected && e->arb.If.SmmuRelease) {
@@ -2018,6 +2018,12 @@ static void iris_cleanup_hw(IRIS_EXT *e) {
 }
 
 static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
+    __atomic_store_n(&e->stop_req, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->irq_pending, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->irq_enabled, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->recovery_armed, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->suspend_armed, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->pm_resume_pending, 0, __ATOMIC_RELEASE);
     klog_reset(&g_IrisLog);
     klog_str(&g_IrisLog, "=== QcomIris v2.5.0.0-uke (SM7675 Iris v3 / vpu30_2v Hardware Video Codec) ===\r\n");
 
@@ -2306,6 +2312,11 @@ static NTSTATUS IrisAddDevice(PDRIVER_OBJECT Drv, PDEVICE_OBJECT Pdo) {
     memset(e, 0, sizeof(*e));
     e->fdo   = fdo;
     e->pdo   = Pdo;
+    KeInitializeDpc(&e->irq_dpc, IrisIrqDpc, e);
+    KeInitializeEvent(&e->irq_evt, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&e->init_evt, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&e->pm_evt, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&e->core_mutex, SynchronizationEvent, TRUE); /* Signalled = unlocked */
     e->lower = IoAttachDeviceToDeviceStack(fdo, Pdo);
     if (!e->lower) { IoDeleteDevice(fdo); return STATUS_NO_SUCH_DEVICE; }
     (void)IoCreateSymbolicLink(&sym_name, &dev_name);
