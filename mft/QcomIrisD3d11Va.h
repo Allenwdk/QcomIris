@@ -32,7 +32,9 @@ static const GUID D3D11_DECODER_PROFILE_HEVC_VLD_MAIN_g          = { 0x5B11D51BU
 static const GUID D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_g        = { 0x107AF0E0U, 0xEF1AU, 0x4D19U, {0xAB,0xA8,0x67,0xA1,0x63,0x07,0x3D,0x13} };
 static const GUID D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0_g       = { 0x463707F8U, 0xA1D0U, 0x4585U, {0x87,0x6D,0x83,0xAA,0x6D,0x60,0xB8,0x9E} };
 static const GUID D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2_g = { 0xA4C749EFU, 0x6ECFU, 0x48AAU, {0x84,0x48,0x50,0xA7,0xA1,0x16,0x5F,0xF7} };
+#ifndef QCOM_IRIS_NO_AV1
 static const GUID D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0_g       = { 0xB8BE4CCBU, 0xCF53U, 0x46BAU, {0x8D,0x59,0xD6,0xB8,0xA6,0xDA,0x5D,0x2A} };
+#endif
 
 /* ConfigBitstreamEncryption / DXVA_NoEncrypt */
 static const GUID DXVA_NoEncrypt_g = { 0x1B81BE64U, 0xA0C7U, 0x11D3U, {0xB9,0x84,0x00,0xC0,0x4F,0x2E,0x73,0xC5} };
@@ -220,14 +222,16 @@ struct QcomIrisD3d11VideoContextVtbl {
 };
 
 /* ---- Profile Mapping Table ---- */
-static const GUID *const g_IrisD3d11Profiles[7] = {
+static const GUID *const g_IrisD3d11Profiles[] = {
     &D3D11_DECODER_PROFILE_H264_VLD_NOFGT_g,
     &D3D11_DECODER_PROFILE_H264_VLD_FGT_g,
     &D3D11_DECODER_PROFILE_HEVC_VLD_MAIN_g,
     &D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_g,
     &D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0_g,
     &D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2_g,
+#ifndef QCOM_IRIS_NO_AV1
     &D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0_g,
+#endif
 };
 
 static int iris_d3d11_profile_to_codec(REFGUID profile, uint32_t *out_codec, int *out_10bit) {
@@ -258,11 +262,13 @@ static int iris_d3d11_profile_to_codec(REFGUID profile, uint32_t *out_codec, int
         if (out_10bit) *out_10bit = 1;
         return 1;
     }
+#ifndef QCOM_IRIS_NO_AV1
     if (guid_eq(profile, &D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0_g)) {
         if (out_codec) *out_codec = IRIS_CODEC_AV1;
         if (out_10bit) *out_10bit = 1;
         return 1;
     }
+#endif
     return 0;
 }
 

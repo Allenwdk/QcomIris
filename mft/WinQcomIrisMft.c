@@ -179,7 +179,12 @@ static const GUID MFMediaType_Video_g          = { 0x73646976U, 0x0000U, 0x0010U
 static const GUID MFVideoFormat_H264_g         = { 0x34363248U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
 static const GUID MFVideoFormat_HEVC_g         = { 0x43564548U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
 static const GUID MFVideoFormat_VP90_g         = { 0x30395056U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
+#ifndef QCOM_IRIS_NO_AV1
 static const GUID MFVideoFormat_AV1_g          = { 0x31305641U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
+#define IRIS_DEC_SUB_COUNT 4U
+#else
+#define IRIS_DEC_SUB_COUNT 3U
+#endif
 static const GUID MFVideoFormat_NV12_g         = { 0x3231564EU, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
 static const GUID MFVideoFormat_P010_g         = { 0x30313050U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
 static const GUID MFVideoFormat_IYUV_g         = { 0x56555949U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
@@ -521,7 +526,9 @@ static int subtype_to_codec(const GUID *sub, uint32_t *out_codec) {
     if (guid_eq(sub, &MFVideoFormat_H264_g)) { *out_codec = WIN_IRIS_CODEC_H264; return 1; }
     if (guid_eq(sub, &MFVideoFormat_HEVC_g)) { *out_codec = WIN_IRIS_CODEC_HEVC; return 1; }
     if (guid_eq(sub, &MFVideoFormat_VP90_g)) { *out_codec = WIN_IRIS_CODEC_VP9;  return 1; }
+#ifndef QCOM_IRIS_NO_AV1
     if (guid_eq(sub, &MFVideoFormat_AV1_g))  { *out_codec = WIN_IRIS_CODEC_AV1;  return 1; }
+#endif
     return 0;
 }
 
@@ -1049,11 +1056,16 @@ static HRESULT WINAPI Mft_GetInputAvailableType(IrisMft *s, DWORD id, DWORD idx,
     (void)s;
     if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
     if (!pp) return E_POINTER;
-    if (idx >= 4U) return MF_E_NO_MORE_TYPES;
+    if (idx >= IRIS_DEC_SUB_COUNT) return MF_E_NO_MORE_TYPES;
 #ifdef WIN_IRIS_MFT_HOST_TEST
     *pp = NULL; return S_OK;
 #else
-    static const GUID *kSubs[4] = { &MFVideoFormat_H264_g, &MFVideoFormat_HEVC_g, &MFVideoFormat_VP90_g, &MFVideoFormat_AV1_g };
+    static const GUID *kSubs[IRIS_DEC_SUB_COUNT] = {
+        &MFVideoFormat_H264_g, &MFVideoFormat_HEVC_g, &MFVideoFormat_VP90_g,
+#ifndef QCOM_IRIS_NO_AV1
+        &MFVideoFormat_AV1_g,
+#endif
+    };
     PFN_MFCreateMediaType pCreate = dyn_MFCreateMediaType();
     if (!pCreate) return E_FAIL;
     IMFMediaType *mt = NULL;
@@ -1224,8 +1236,13 @@ static HRESULT WINAPI Mft_GetInputCurrentType(IrisMft *s, DWORD id, IMFMediaType
             return chr;
         }
     } else {
-        static const GUID *kSubs[4] = { &MFVideoFormat_H264_g, &MFVideoFormat_HEVC_g, &MFVideoFormat_VP90_g, &MFVideoFormat_AV1_g };
-        uint32_t c = (s->codec < 4U) ? s->codec : 0U;
+        static const GUID *kSubs[IRIS_DEC_SUB_COUNT] = {
+            &MFVideoFormat_H264_g, &MFVideoFormat_HEVC_g, &MFVideoFormat_VP90_g,
+#ifndef QCOM_IRIS_NO_AV1
+            &MFVideoFormat_AV1_g,
+#endif
+        };
+        uint32_t c = (s->codec < IRIS_DEC_SUB_COUNT) ? s->codec : 0U;
         clone->lpVtbl->SetGUID(clone, &MF_MT_MAJOR_TYPE_g, &MFMediaType_Video_g);
         clone->lpVtbl->SetGUID(clone, &MF_MT_SUBTYPE_g, kSubs[c]);
         clone->lpVtbl->SetUINT64(clone, &MF_MT_FRAME_SIZE_g,
@@ -2592,11 +2609,13 @@ STDAPI DllRegisterServer(void) {
     reg_clsid_inproc(dec_sub, mod_path, n);
     reg_clsid_inproc(enc_sub, mod_path, n);
 
-    MFT_REGISTER_TYPE_INFO dec_in[4] = {
+    MFT_REGISTER_TYPE_INFO dec_in[] = {
         { MFMediaType_Video_g, MFVideoFormat_H264_g },
         { MFMediaType_Video_g, MFVideoFormat_HEVC_g },
         { MFMediaType_Video_g, MFVideoFormat_VP90_g },
+#ifndef QCOM_IRIS_NO_AV1
         { MFMediaType_Video_g, MFVideoFormat_AV1_g  },
+#endif
     };
     MFT_REGISTER_TYPE_INFO dec_out[2] = {
         { MFMediaType_Video_g, MFVideoFormat_NV12_g },
@@ -2612,8 +2631,13 @@ STDAPI DllRegisterServer(void) {
         { MFMediaType_Video_g, MFVideoFormat_H264_g },
         { MFMediaType_Video_g, MFVideoFormat_HEVC_g },
     };
+#ifdef QCOM_IRIS_NO_AV1
+    static WCHAR dec_name[] = L"Qualcomm SM7675 Iris v3 Hardware Video Decoder";
+    static WCHAR enc_name[] = L"Qualcomm SM7675 Iris v3 Hardware Video Encoder";
+#else
     static WCHAR dec_name[] = L"Qualcomm SM8550 Iris v3 Hardware Video Decoder";
     static WCHAR enc_name[] = L"Qualcomm SM8550 Iris v3 Hardware Video Encoder";
+#endif
     if (!g_hMfPlat) g_hMfPlat = LoadLibraryW(L"mfplat.dll");
     if (!g_hMfPlat) return E_FAIL;
     PFN_MFStartup   pStart = (PFN_MFStartup)GetProcAddress(g_hMfPlat, "MFStartup");
@@ -2622,7 +2646,8 @@ STDAPI DllRegisterServer(void) {
     if (!pReg) return E_FAIL;
     if (pStart) (void)pStart(0x00020070U, 0U);
     HRESULT hr1 = pReg(CLSID_QcomIrisH264Decoder, MFT_CATEGORY_VIDEO_DECODER_g, dec_name,
-                       0x00000001U /* MFT_ENUM_FLAG_SYNCMFT */, 4U, dec_in, 2U, dec_out, NULL);
+                       0x00000001U /* MFT_ENUM_FLAG_SYNCMFT */,
+                       (UINT32)(sizeof(dec_in) / sizeof(dec_in[0])), dec_in, 2U, dec_out, NULL);
     HRESULT hr2 = pReg(CLSID_QcomIrisH264Encoder, MFT_CATEGORY_VIDEO_ENCODER_g, enc_name,
                        0x00000001U /* MFT_ENUM_FLAG_SYNCMFT */, 4U, enc_in, 2U, enc_out, NULL);
     if (pStop) (void)pStop();

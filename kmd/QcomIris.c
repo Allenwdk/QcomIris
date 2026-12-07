@@ -1164,6 +1164,9 @@ static int iris_ensure_core_ready(IRIS_EXT *e) {
     if (__atomic_exchange_n(&e->pm_resume_pending, 0, __ATOMIC_ACQ_REL)) {
         iris_smmu_resume_restore(e);
     }
+    if (e->core.state == QcomIrisCoreError) {
+        qcom_iris_core_recover(&e->core);
+    }
     if (e->core.state == QcomIrisCoreInit) return 0;
     int rc = qcom_iris_core_get(&e->core);
     if (rc == 0) {
@@ -1376,8 +1379,8 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
         WIN_IRIS_OPEN_RESP *resp = (WIN_IRIS_OPEN_RESP *)buf;
         memset(resp, 0, sizeof(*resp));
 
-        if (req.codec > WIN_IRIS_CODEC_AV1) {
-            resp->status = -22;
+        if (req.codec > WIN_IRIS_CODEC_VP9) {
+            resp->status = -95; /* SM7675 vpu30_2v does not support HW AV1 decode */
             info = sizeof(WIN_IRIS_OPEN_RESP);
             break;
         }
