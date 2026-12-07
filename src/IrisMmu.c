@@ -96,10 +96,12 @@ static ArmSmmu4KStatus update(struct qcom_iris_mmu *m, size_t count, unsigned ma
                                                  m->poll_budget, &r);
 }
 
-int qcom_iris_mmu_map(struct qcom_iris_mmu *m, const struct qcom_iris_segment *segments, size_t count, uint32_t align, uint32_t *iova)
+int qcom_iris_mmu_map_attr(struct qcom_iris_mmu *m, const struct qcom_iris_segment *segments, size_t count, uint32_t align,
+                           unsigned writeback, unsigned shareability, uint32_t *iova)
 {
     if (!m->programmed || m->poisoned) return -EIO;
-    if (!segments || !count || !iova) return -EINVAL;
+    if (!segments || !count || !iova || writeback > 1u || (shareability != 2u && shareability != 3u)) return -EINVAL;
+    ArmSmmu4KRange attr = {0, 0, 0, ArmSmmu4KRead | ArmSmmu4KWrite, writeback, shareability};
     uint64_t total = 0;
     size_t runs = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -119,7 +121,7 @@ int qcom_iris_mmu_map(struct qcom_iris_mmu *m, const struct qcom_iris_segment *s
         if (n && m->changes[n - 1].physical + m->changes[n - 1].bytes == segments[i].physical) {
             m->changes[n - 1].bytes += segments[i].bytes;
         } else {
-            m->changes[n] = attributes;
+            m->changes[n] = attr;
             m->changes[n].iova = at;
             m->changes[n].physical = segments[i].physical;
             m->changes[n].bytes = segments[i].bytes;
@@ -143,6 +145,11 @@ int qcom_iris_mmu_map(struct qcom_iris_mmu *m, const struct qcom_iris_segment *s
     m->count += n;
     *iova = base;
     return 0;
+}
+
+int qcom_iris_mmu_map(struct qcom_iris_mmu *m, const struct qcom_iris_segment *segments, size_t count, uint32_t align, uint32_t *iova)
+{
+    return qcom_iris_mmu_map_attr(m, segments, count, align, attributes.writeback, attributes.shareability, iova);
 }
 
 int qcom_iris_mmu_unmap(struct qcom_iris_mmu *m, uint32_t iova, uint64_t bytes)

@@ -23,6 +23,10 @@
 #define IOCTL_IRIS_ENC_CONFIGURE        0x00222018U
 #define IOCTL_IRIS_ENC_SUBMIT_FRAME     0x0022201CU
 
+/* Zero-Copy GPU DMA-BUF Decode IOCTLs (V4L2_MEMORY_DMABUF equivalent: 0 CPU pixel copy, 64B output) */
+#define IOCTL_IRIS_ATTACH_GPU_BUFS      0x00222020U
+#define IOCTL_IRIS_DECODE_ZC            0x00222024U
+
 /* Codec enum matching enum qcom_iris_codec */
 #define IRIS_CODEC_H264                 0U
 #define IRIS_CODEC_HEVC                 1U
@@ -50,13 +54,17 @@
 
 /* Flags for IOCTL_IRIS_OPEN_SESSION (WIN_IRIS_OPEN_REQ.flags, 100% ABI backward-compatible) */
 #define WIN_IRIS_OPEN_FLAG_DECODE_ORDER     (1U << 0) /* HFI_PROP_DECODE_ORDER_OUTPUT=1 (immediate decode-order output for D3D11VA) */
+#define WIN_IRIS_OPEN_FLAG_EXTERNAL_OUT_BUFS (1U << 1) /* Zero-copy GPU-owned output buffers attached via IOCTL_IRIS_ATTACH_GPU_BUFS */
 
-/* Flags & status values for IOCTL_IRIS_DECODE_FRAME (100% ABI backward-compatible) */
+/* Flags & status values for IOCTL_IRIS_DECODE_FRAME / IOCTL_IRIS_DECODE_ZC (100% ABI backward-compatible) */
 #define IRIS_DECODE_FLAG_DRAIN              (1U << 0)
 #define IRIS_DECODE_FLAG_NEED_MORE_INPUT    (1U << 1)
 #define IRIS_DECODE_FLAG_NONBLOCK           (1U << 2) /* Instant non-blocking FIFO pull when in_bytes == 0 */
 #define IRIS_DECODE_STATUS_OK               0
 #define IRIS_DECODE_STATUS_NEED_MORE_INPUT  1
+#define IRIS_DECODE_STATUS_NEED_BUFS        2         /* Initial SC or DRC requires caller to attach GPU output buffers */
+
+#define IRIS_ZC_MAX_BUFS                    16U
 
 /* Flags for IRIS_ENC_SUBMIT_REQ */
 #define IRIS_ENC_FLAG_FORCE_KEYFRAME    (1U << 0)
@@ -129,6 +137,51 @@ typedef struct _WIN_IRIS_DECODE_RESP {
     uint32_t frames_decoded;
     uint32_t irq_count;
 } WIN_IRIS_DECODE_RESP;
+
+/* ---- Zero-Copy GPU DMA-BUF Output Ring IOCTLs (Adreno740 GEM BO <-> Iris SMMU) ---- */
+
+typedef struct _WIN_IRIS_ATTACH_BUFS_REQ {
+    uint32_t session_handle;
+    uint32_t buf_count;                     /* 2..IRIS_ZC_MAX_BUFS */
+    uint32_t gem_handles[IRIS_ZC_MAX_BUFS]; /* Adreno740 GEM BO handles owned by caller process */
+    uint32_t buf_sizes[IRIS_ZC_MAX_BUFS];   /* Byte sizes (>= required output_size, 4KB-aligned) */
+} WIN_IRIS_ATTACH_BUFS_REQ;
+
+typedef struct _WIN_IRIS_ATTACH_BUFS_RESP {
+    int32_t  status;                        /* 0 = OK, negative = -errno */
+    uint32_t attached_count;
+    uint32_t output_stride;
+    uint32_t output_height;
+} WIN_IRIS_ATTACH_BUFS_RESP;
+
+/*
+ * Zero-copy decode IOCTL (IOCTL_IRIS_DECODE_ZC):
+ *   Input buffer:  WIN_IRIS_DECODE_ZC_REQ followed by `in_bytes` of Annex-B / IVF bitstream.
+ *   Output buffer: Fixed 64-byte WIN_IRIS_DECODE_ZC_RESP (ZERO pixel copy through IOCTL!).
+ */
+typedef struct _WIN_IRIS_DECODE_ZC_REQ {
+    uint32_t session_handle;
+    uint32_t flags;                         /* IRIS_DECODE_FLAG_* */
+    uint64_t timestamp_us;
+    uint32_t in_bytes;                      /* Compressed bitstream bytes following header */
+    uint32_t release_buf_mask;              /* Bitmask of GPU-copied output buffer indices to re-queue to Iris HW */
+} WIN_IRIS_DECODE_ZC_REQ;
+
+typedef struct _WIN_IRIS_DECODE_ZC_RESP {
+    int32_t  status;                        /* 0=OK frame ready, 1=NEED_MORE_INPUT, 2=NEED_BUFS, <0=error */
+    uint32_t buf_index;                     /* Output buffer index (0..buf_count-1) when status==0 */
+    uint32_t out_width;                     /* Aligned NV12/P010 stride (bytes per Y row) */
+    uint32_t out_height;                    /* Aligned luma scanlines (Y plane height) */
+    uint32_t crop_width;
+    uint32_t crop_height;
+    uint32_t bit_depth;                     /* 8 (NV12) or 10 (P010) */
+    uint32_t picture_type;
+    uint64_t timestamp_us;
+    uint32_t min_buf_count;                 /* Populated when status==NEED_BUFS */
+    uint32_t req_buf_size;                  /* 4KB-aligned byte size when status==NEED_BUFS */
+    uint32_t hw_queued_count;               /* Output buffers currently queued in Iris HW */
+    uint32_t frames_decoded;
+} WIN_IRIS_DECODE_ZC_RESP;
 
 /* ---- Hardware Video Encoder (H.264 / HEVC, NV12 / P010 -> Annex-B) IOCTL Payloads ---- */
 

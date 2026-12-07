@@ -44,6 +44,9 @@ int qcom_iris_mmu_prepare(struct qcom_iris_mmu *, const struct qcom_iris_mmu_mem
 int qcom_iris_mmu_program(struct qcom_iris_mmu *, const ArmSmmu4KIo *, unsigned bank, unsigned asid, unsigned poll_budget);
 /* Maps the segments, in order, at one fresh device range aligned to align (a power of two, at least 4 KiB). */
 int qcom_iris_mmu_map(struct qcom_iris_mmu *, const struct qcom_iris_segment *, size_t count, uint32_t align, uint32_t *iova);
+/* Maps segments with explicit ARMv8 MAIR attribute (writeback: 0=NC MAIR0, 1=WBWA MAIR1; shareability: 2=OSH, 3=ISH). */
+int qcom_iris_mmu_map_attr(struct qcom_iris_mmu *, const struct qcom_iris_segment *, size_t count, uint32_t align,
+                           unsigned writeback, unsigned shareability, uint32_t *iova);
 /* Unmaps a whole range qcom_iris_mmu_map returned (its address and the total bytes mapped). */
 int qcom_iris_mmu_unmap(struct qcom_iris_mmu *, uint32_t iova, uint64_t bytes);
 /* Disables the bank (the streams are unrouted first); the table pages stay the caller's until it frees them. */
