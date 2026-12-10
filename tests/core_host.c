@@ -211,7 +211,7 @@ int main(void)
     assert(qcom_iris_core_init(&core) == -EINVAL);
     qcom_iris_core_deinit(&core);
     mode = Silent;
-    assert(qcom_iris_core_init(&core) == -ETIMEDOUT && core.state == QcomIrisCoreError);
+    assert(qcom_iris_core_init(&core) == -ETIMEDOUT && core.state == QcomIrisCoreDeinit && !core.powered);
     qcom_iris_core_deinit(&core);
     printf("core: init, runtime suspend and resume, dispatch, watchdog recovery, refused and silent init: ok\n");
     return 0;

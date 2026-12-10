@@ -257,18 +257,48 @@ bool sm7675_video_cc_controller_on(const struct sm7675_video_cc_io *io, struct s
     if (s->controller_on) return true;
     if (!gdsc_on(io, Mvs0cGdscr)) return fail(s, Sm7675VideoStepMvs0cGdsc, rd(io, Sm7675VideoCc, Mvs0cGdscr + GDSC_CFG));
     if (!checked_update(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, CBCR_ARES, CBCR_ARES) ||
-        !checked_update(io, Sm7675VideoCc, Mvs0cCbcr, CBCR_ARES, CBCR_ARES))
-        return fail(s, Sm7675VideoStepReset, rd(io, Sm7675VideoCc, Mvs0cCbcr));
+        !checked_update(io, Sm7675VideoCc, Mvs0cCbcr, CBCR_ARES, CBCR_ARES)) {
+        const uint32_t v = rd(io, Sm7675VideoCc, Mvs0cCbcr);
+        update(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, CBCR_ARES, 0);
+        update(io, Sm7675VideoCc, Mvs0cCbcr, CBCR_ARES, 0);
+        (void)gdsc_off(io, Mvs0cGdscr);
+        return fail(s, Sm7675VideoStepReset, v);
+    }
     io->delay_us(io->context, 1000);
     if (!checked_update(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, CBCR_ARES, 0) ||
-        !checked_update(io, Sm7675VideoCc, Mvs0cCbcr, CBCR_ARES, 0))
-        return fail(s, Sm7675VideoStepReset, rd(io, Sm7675VideoCc, Mvs0cCbcr));
-    if (!branch(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, true, true, true))
-        return fail(s, Sm7675VideoStepAxiClock, rd(io, Sm7675VideoGcc, GccVideoAxi0Cbcr));
-    if (!pll_enable(io, Pll0)) return fail(s, Sm7675VideoStepPll0Lock, rd(io, Sm7675VideoCc, Pll0 + PllMode));
-    if (!rcg_configure(io, Mvs0Rcg, 1, 1)) return fail(s, Sm7675VideoStepRcg, rd(io, Sm7675VideoCc, Mvs0Rcg));
-    if (!branch(io, Sm7675VideoCc, Mvs0cCbcr, true, false, false))
-        return fail(s, Sm7675VideoStepCtrlClock, rd(io, Sm7675VideoCc, Mvs0cCbcr));
+        !checked_update(io, Sm7675VideoCc, Mvs0cCbcr, CBCR_ARES, 0)) {
+        const uint32_t v = rd(io, Sm7675VideoCc, Mvs0cCbcr);
+        update(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, CBCR_ARES, 0);
+        update(io, Sm7675VideoCc, Mvs0cCbcr, CBCR_ARES, 0);
+        (void)gdsc_off(io, Mvs0cGdscr);
+        return fail(s, Sm7675VideoStepReset, v);
+    }
+    if (!branch(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, true, true, true)) {
+        const uint32_t v = rd(io, Sm7675VideoGcc, GccVideoAxi0Cbcr);
+        (void)gdsc_off(io, Mvs0cGdscr);
+        return fail(s, Sm7675VideoStepAxiClock, v);
+    }
+    if (!pll_enable(io, Pll0)) {
+        const uint32_t v = rd(io, Sm7675VideoCc, Pll0 + PllMode);
+        (void)branch(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, false, true, true);
+        (void)gdsc_off(io, Mvs0cGdscr);
+        return fail(s, Sm7675VideoStepPll0Lock, v);
+    }
+    if (!rcg_configure(io, Mvs0Rcg, 1, 1)) {
+        const uint32_t v = rd(io, Sm7675VideoCc, Mvs0Rcg);
+        pll_disable(io, Pll0);
+        (void)branch(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, false, true, true);
+        (void)gdsc_off(io, Mvs0cGdscr);
+        return fail(s, Sm7675VideoStepRcg, v);
+    }
+    if (!branch(io, Sm7675VideoCc, Mvs0cCbcr, true, false, false)) {
+        const uint32_t v = rd(io, Sm7675VideoCc, Mvs0cCbcr);
+        (void)rcg_shared_set(io, Mvs0Rcg, 0);
+        pll_disable(io, Pll0);
+        (void)branch(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, false, true, true);
+        (void)gdsc_off(io, Mvs0cGdscr);
+        return fail(s, Sm7675VideoStepCtrlClock, v);
+    }
     s->controller_on = true;
     return true;
 }
@@ -278,8 +308,11 @@ bool sm7675_video_cc_hardware_on(const struct sm7675_video_cc_io *io, struct sm7
     if (!io || !s || !s->controller_on) return false;
     if (s->hardware_on) return true;
     if (!gdsc_on(io, Mvs0Gdscr)) return fail(s, Sm7675VideoStepMvs0Gdsc, rd(io, Sm7675VideoCc, Mvs0Gdscr + GDSC_CFG));
-    if (!branch(io, Sm7675VideoCc, Mvs0Cbcr, true, true, true))
-        return fail(s, Sm7675VideoStepHwClock, rd(io, Sm7675VideoCc, Mvs0Cbcr));
+    if (!branch(io, Sm7675VideoCc, Mvs0Cbcr, true, true, true)) {
+        const uint32_t v = rd(io, Sm7675VideoCc, Mvs0Cbcr);
+        (void)gdsc_off(io, Mvs0Gdscr);
+        return fail(s, Sm7675VideoStepHwClock, v);
+    }
     s->hardware_on = true;
     return true;
 }

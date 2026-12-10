@@ -118,9 +118,9 @@ int qcom_iris_core_init(struct qcom_iris_core *c)
     c->last_busy_ms = c->ops->now_ms(c->ops->context);
     /* iris_wait_for_system_response, the lock dropped */
     if (!c->ops->wait_init(c->ops->context, QCOM_IRIS_RESPONSE_TIMEOUT_MS)) {
-        c->state = QcomIrisCoreError;
+        ret = -ETIMEDOUT;
         note(c, "iris: no answer to the system init");
-        return -ETIMEDOUT;
+        goto firmware;
     }
     return c->state == QcomIrisCoreInit ? 0 : -EIO;
 firmware: {
@@ -292,7 +292,7 @@ static void flush_debug(struct qcom_iris_core *c)
     int n;
     while ((n = qcom_iris_queue_read(&c->queues, QcomIrisDbgQ, c->message, sizeof c->message)) > 0) {
         const struct hfi_debug_header *h = (const struct hfi_debug_header *)c->message;
-        if (h->size < sizeof *h || h->size >= sizeof c->message) continue;
+        if (h->size <= sizeof *h + 1 || h->size > (uint32_t)n || h->size >= sizeof c->message) continue;
         c->message[h->size] = 0;
         note(c, (const char *)c->message + sizeof *h + 1);
     }
