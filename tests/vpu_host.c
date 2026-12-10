@@ -28,7 +28,7 @@ int main(void)
     struct qcom_iris_vpu_io io = {NULL, rd, wr, delay};
     regs[0xb0010 / 4] = 0xff;
     qcom_iris_vpu_preset(&io);
-    assert(regs[0xb0010 / 4] == (0xffu & ~0xcu) && regs[0xb0088 / 4] == 0);
+    assert(regs[0xb0010 / 4] == 0xffu && regs[0xb0088 / 4] == 0);
 
     uint32_t status = 0;
     boot_reply = 1;

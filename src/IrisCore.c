@@ -45,8 +45,8 @@ static int power_on(struct qcom_iris_core *c)
 static int power_off(struct qcom_iris_core *c)
 {
     if (!c->powered) return 0;
-    /* Mask the IRQ while the register aperture is still powered. */
-    if (!qcom_iris_vpu_watchdog(c->intr_status)) c->ops->disable_irq(c->ops->context);
+    /* Unconditionally mask and drain the IRQ while the register aperture is still powered. */
+    c->ops->disable_irq(c->ops->context);
     qcom_iris_vpu3_power_off_hardware(&c->vpu, c->num_vpp_pipe);
     int ret = c->ops->power_off_hardware(c->ops->context);
     if (!ret) ret = c->ops->power_off_controller(c->ops->context);

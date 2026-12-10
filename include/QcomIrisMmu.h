@@ -44,6 +44,8 @@ int qcom_iris_mmu_prepare(struct qcom_iris_mmu *, const struct qcom_iris_mmu_mem
 int qcom_iris_mmu_program(struct qcom_iris_mmu *, const ArmSmmu4KIo *, unsigned bank, unsigned asid, unsigned poll_budget);
 /* Maps the segments, in order, at one fresh device range aligned to align (a power of two, at least 4 KiB). */
 int qcom_iris_mmu_map(struct qcom_iris_mmu *, const struct qcom_iris_segment *, size_t count, uint32_t align, uint32_t *iova);
+/* Same as qcom_iris_mmu_map, but with Normal Non-Cacheable (outer shareable) page attributes for coherent HFI/SFR queues. */
+int qcom_iris_mmu_map_nc(struct qcom_iris_mmu *, const struct qcom_iris_segment *, size_t count, uint32_t align, uint32_t *iova);
 /* Map one firmware MMIO page above the DMA allocation window. */
 int qcom_iris_mmu_map_device(struct qcom_iris_mmu *, uint32_t iova, uint64_t physical);
 /* Unmaps a whole range qcom_iris_mmu_map returned (its address and the total bytes mapped). */

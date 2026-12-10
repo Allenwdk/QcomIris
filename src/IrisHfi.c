@@ -69,7 +69,7 @@ int qcom_iris_queue_write(const struct qcom_iris_queues *q, const void *packet, 
     const uint32_t write_idx = h->write_idx * 4, read_idx = h->read_idx * 4;
     if (!packet || !size || (size & 3) || write_idx >= QCOM_IRIS_IFACEQ_QUEUE_SIZE || read_idx >= QCOM_IRIS_IFACEQ_QUEUE_SIZE) return -1;
     const uint32_t empty = write_idx < read_idx ? read_idx - write_idx : QCOM_IRIS_IFACEQ_QUEUE_SIZE - (write_idx - read_idx);
-    if (empty < size) return -1;
+    if (empty <= size) return -1;
     h->tx_req = 0;
     uint32_t new_write = write_idx + size;
     if (new_write < QCOM_IRIS_IFACEQ_QUEUE_SIZE) {
@@ -92,36 +92,38 @@ int qcom_iris_queue_read(const struct qcom_iris_queues *q, unsigned id, void *pa
     volatile struct qcom_iris_queue_header *h = &table(q)->q_hdr[id];
     volatile uint8_t *queue = q->base + queue_offset(id);
     const uint32_t receive_request = id == QcomIrisMsgQ ? 1 : 0;
-    const uint32_t write_idx = h->write_idx * 4, read_idx = h->read_idx * 4;
-    if (read_idx == write_idx) {
+    const uint32_t write_words = h->write_idx, read_words = h->read_idx;
+    if (read_words == write_words) {
         h->rx_req = receive_request;
         barrier();
         return 0;
     }
-    if (read_idx > QCOM_IRIS_IFACEQ_QUEUE_SIZE - 4 || write_idx >= QCOM_IRIS_IFACEQ_QUEUE_SIZE) return -1;
+    if (read_words >= QCOM_IRIS_IFACEQ_QUEUE_SIZE / 4 || write_words >= QCOM_IRIS_IFACEQ_QUEUE_SIZE / 4) return -1;
+    const uint32_t write_idx = write_words * 4, read_idx = read_words * 4;
+    const uint32_t avail = write_idx > read_idx ? write_idx - read_idx : QCOM_IRIS_IFACEQ_QUEUE_SIZE - (read_idx - write_idx);
     barrier();
     uint32_t size;
     copy_out((uint8_t *)&size, queue + read_idx, 4);
-    if (!size) return -1;
+    if (size < 4 || (size & 3) || size > avail || size > QCOM_IRIS_CORE_PKT_SIZE || size > capacity) {
+        /* Invalid, truncated, or oversized packet: drop by advancing reader to writer. */
+        h->rx_req = receive_request;
+        h->read_idx = write_idx / 4;
+        barrier();
+        return -1;
+    }
     uint32_t new_read = read_idx + size;
-    int result = (int)size;
-    if (size <= QCOM_IRIS_CORE_PKT_SIZE && size <= capacity) {
-        if (new_read < QCOM_IRIS_IFACEQ_QUEUE_SIZE) {
-            copy_out(packet, queue + read_idx, size);
-        } else {
-            const uint32_t residue = new_read - QCOM_IRIS_IFACEQ_QUEUE_SIZE;
-            copy_out(packet, queue + read_idx, size - residue);
-            copy_out((uint8_t *)packet + size - residue, queue, residue);
-            new_read = residue;
-        }
+    if (new_read < QCOM_IRIS_IFACEQ_QUEUE_SIZE) {
+        copy_out(packet, queue + read_idx, size);
     } else {
-        new_read = write_idx;   /* the mainline drop: skip to the writer */
-        result = -1;
+        const uint32_t residue = new_read - QCOM_IRIS_IFACEQ_QUEUE_SIZE;
+        copy_out(packet, queue + read_idx, size - residue);
+        copy_out((uint8_t *)packet + size - residue, queue, residue);
+        new_read = residue;
     }
     h->rx_req = receive_request;
     h->read_idx = new_read / 4;
     barrier();
-    return result;
+    return (int)size;
 }
 
 void qcom_iris_hfi_begin(struct qcom_iris_hfi_writer *w, uint8_t *buffer, uint32_t capacity, uint32_t session_id, uint32_t header_id)

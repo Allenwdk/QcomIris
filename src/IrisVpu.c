@@ -72,7 +72,6 @@ static bool poll(const struct qcom_iris_vpu_io *io, uint32_t offset, uint32_t ma
 void qcom_iris_vpu_preset(const struct qcom_iris_vpu_io *io)
 {
     wr(io, WRAPPER_PRESET, 0);
-    wr(io, WRAPPER_INTR_MASK, rd(io, WRAPPER_INTR_MASK) & ~(WRAPPER_INTR_MASK_A2HWD | WRAPPER_INTR_MASK_A2HCPU));
 }
 
 int qcom_iris_vpu_boot(const struct qcom_iris_vpu_io *io, uint32_t queue, uint32_t uc_region_size, uint32_t sfr, uint32_t *status)

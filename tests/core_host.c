@@ -80,10 +80,10 @@ static void fw_run(void)
                 qcom_iris_hfi_add(&w, HFI_PROP_IMAGE_VERSION, 0, HFI_PAYLOAD_STRING, HFI_PORT_NONE, 0, version, sizeof version);
                 fw_write(QcomIrisMsgQ, out, qcom_iris_hfi_size(&w));
                 uint8_t debug[64] = {0};
-                const uint32_t size = 16 + 1 + 12;
+                const uint32_t size = 32;
                 memcpy(debug, &size, 4);
                 memcpy(debug + 17, "fw: ready  ", 11);
-                fw_write(QcomIrisDbgQ, debug, (size + 3) & ~3u);
+                fw_write(QcomIrisDbgQ, debug, size);
             } else if (p->type == HFI_PROP_INTRA_FRAME_POWER_COLLAPSE) {
                 ++ifpcs;
             } else if (p->type == HFI_CMD_POWER_COLLAPSE) {
@@ -117,7 +117,7 @@ static int unload_error;
 static int unload(void *c) {(void)c; step("unload"); return unload_error;}
 static int remote(void *c, bool resume) {(void)c; step(resume ? "remote-on" : "remote-off"); return 0;}
 static void enable_irq(void *c) {(void)c; assert(!irq_enabled); irq_enabled = true; step("irq-on");}
-static void disable_irq(void *c) {(void)c; assert(irq_enabled); irq_enabled = false; step("irq-off");}
+static void disable_irq(void *c) {(void)c; irq_enabled = false; step("irq-off");}
 static bool wait_init(void *c, unsigned ms)
 {
     (void)c;
@@ -193,7 +193,7 @@ int main(void)
     trace[0] = 0;
     regs[0xa0048 / 4] = 0;
     qcom_iris_core_recover(&core);
-    assert(!strncmp(trace, "unload hw-off ctrl-off ctrl-on hw-on irq-on load hwmode ", 56) && core.state == QcomIrisCoreInit && inits == 2);
+    assert(!strncmp(trace, "unload irq-off hw-off ctrl-off ctrl-on hw-on irq-on load hwmode ", 64) && core.state == QcomIrisCoreInit && inits == 2);
     qcom_iris_core_remove_session(&core, &session);
 
     /* A failed PAS shutdown leaves the clocks and firmware-owned queues intact. */

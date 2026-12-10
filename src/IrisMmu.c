@@ -8,6 +8,7 @@
 #endif
 
 static const ArmSmmu4KRange attributes = {0, 0, 0, ArmSmmu4KRead | ArmSmmu4KWrite, 1, 3};
+static const ArmSmmu4KRange attributes_nc = {0, 0, 0, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 2};
 
 static int status_errno(ArmSmmu4KStatus s)
 {
@@ -97,7 +98,8 @@ static ArmSmmu4KStatus update(struct qcom_iris_mmu *m, size_t count, unsigned ma
                                                  m->poll_budget, &r);
 }
 
-int qcom_iris_mmu_map(struct qcom_iris_mmu *m, const struct qcom_iris_segment *segments, size_t count, uint32_t align, uint32_t *iova)
+static int mmu_map_with_attr(struct qcom_iris_mmu *m, const struct qcom_iris_segment *segments, size_t count, uint32_t align,
+                             const ArmSmmu4KRange *attr, uint32_t *iova)
 {
     if (!m->programmed || m->poisoned) return -EIO;
     if (!segments || !count || !iova) return -EINVAL;
@@ -120,7 +122,7 @@ int qcom_iris_mmu_map(struct qcom_iris_mmu *m, const struct qcom_iris_segment *s
         if (n && m->changes[n - 1].physical + m->changes[n - 1].bytes == segments[i].physical) {
             m->changes[n - 1].bytes += segments[i].bytes;
         } else {
-            m->changes[n] = attributes;
+            m->changes[n] = *attr;
             m->changes[n].iova = at;
             m->changes[n].physical = segments[i].physical;
             m->changes[n].bytes = segments[i].bytes;
@@ -144,6 +146,16 @@ int qcom_iris_mmu_map(struct qcom_iris_mmu *m, const struct qcom_iris_segment *s
     m->count += n;
     *iova = base;
     return 0;
+}
+
+int qcom_iris_mmu_map(struct qcom_iris_mmu *m, const struct qcom_iris_segment *segments, size_t count, uint32_t align, uint32_t *iova)
+{
+    return mmu_map_with_attr(m, segments, count, align, &attributes, iova);
+}
+
+int qcom_iris_mmu_map_nc(struct qcom_iris_mmu *m, const struct qcom_iris_segment *segments, size_t count, uint32_t align, uint32_t *iova)
+{
+    return mmu_map_with_attr(m, segments, count, align, &attributes_nc, iova);
 }
 
 int qcom_iris_mmu_map_device(struct qcom_iris_mmu *m, uint32_t iova, uint64_t physical)
