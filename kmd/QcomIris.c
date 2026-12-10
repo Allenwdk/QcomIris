@@ -84,6 +84,23 @@ DLLIMPORT VOID      NTAPI RtlMoveMemory(PVOID Destination, const VOID *Source, S
 DLLIMPORT VOID      NTAPI RtlZeroMemory(PVOID Destination, SIZE_T Length);
 DLLIMPORT VOID      NTAPI RtlFillMemory(PVOID Destination, SIZE_T Length, UCHAR Fill);
 
+typedef NTSTATUS (*PDRIVER_NOTIFICATION_CALLBACK_ROUTINE)(PVOID NotificationStructure, PVOID Context);
+/* PIO_WORKITEM and PIO_WORKITEM_ROUTINE are already defined in win_hid_irq.h */
+#define IRIS_EVENT_CAT_DEVICE_INTERFACE_CHANGE 2U
+#define IRIS_PNPNOTIFY_INCLUDE_EXISTING        0x00000001U
+#define IRIS_WORK_QUEUE_DELAYED                1U
+#define IRIS_NOTIFICATION_EVENT                0U
+DLLIMPORT NTSTATUS     NTAPI IoRegisterPlugPlayNotification(
+    ULONG EventCategory, ULONG EventCategoryFlags, PVOID EventCategoryData,
+    PDRIVER_OBJECT DriverObject, PDRIVER_NOTIFICATION_CALLBACK_ROUTINE CallbackRoutine,
+    PVOID Context, PVOID *NotificationEntry);
+DLLIMPORT NTSTATUS     NTAPI IoUnregisterPlugPlayNotificationEx(PVOID NotificationEntry);
+DLLIMPORT PIO_WORKITEM NTAPI IoAllocateWorkItem(PDEVICE_OBJECT DeviceObject);
+DLLIMPORT VOID         NTAPI IoFreeWorkItem(PIO_WORKITEM IoWorkItem);
+DLLIMPORT VOID         NTAPI IoQueueWorkItem(PIO_WORKITEM IoWorkItem, PIO_WORKITEM_ROUTINE WorkerRoutine,
+                                             ULONG QueueType, PVOID Context);
+DLLIMPORT VOID         NTAPI KeClearEvent(PKEVENT Event);
+
 #define IRIS_POOL_TAG               0x53495249U /* 'IRIS' */
 #define PA_APPS_SMMU                0x15000000ULL
 #define APPS_SMMU_WINDOW_BYTES      0x00100000U
@@ -299,6 +316,19 @@ typedef struct _IRIS_EXT {
     uint64_t           suspend_due_ms;
     PVOID              irq_thread;
     PVOID              pm_thread;
+
+    BOOLEAN            has_irq_desc;
+    UCHAR              irq_share;
+    USHORT             irq_flags;
+    ULONG              irq_level;
+    ULONG              irq_vector;
+    ULONG_PTR          irq_affinity;
+    PVOID              arb_pnp_notif;
+    PIO_WORKITEM       arb_workitem;
+    KEVENT             arb_work_idle;
+    BOOLEAN            arb_work_idle_init;
+    volatile LONG      arb_work_queued;
+    volatile LONG      hw_init_started;
 
     struct qcom_iris_core      core;
     struct qcom_iris_core_ops  core_ops;
@@ -2257,6 +2287,19 @@ static void iris_cleanup_hw(IRIS_EXT *e) {
     __atomic_store_n(&e->stop_req, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&e->recovery_armed, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&e->suspend_armed, 0, __ATOMIC_RELEASE);
+    if (e->arb_pnp_notif) {
+        (void)IoUnregisterPlugPlayNotificationEx(e->arb_pnp_notif);
+        e->arb_pnp_notif = NULL;
+    }
+    if (e->arb_work_idle_init) {
+        KeWaitForSingleObject(&e->arb_work_idle, Executive, KernelMode, FALSE, NULL);
+    }
+    if (e->arb_workitem) {
+        IoFreeWorkItem(e->arb_workitem);
+        e->arb_workitem = NULL;
+    }
+    __atomic_store_n(&e->arb_work_queued, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->hw_init_started, 0, __ATOMIC_RELEASE);
     if (e->pm_thread) {
         KeSetEvent(&e->pm_evt, IO_NO_INCREMENT, FALSE);
         KeWaitForSingleObject(e->pm_thread, Executive, KernelMode, FALSE, NULL);
@@ -2305,39 +2348,8 @@ static void iris_cleanup_hw(IRIS_EXT *e) {
     if (e->smmu_gr_va) { MmUnmapIoSpace((PVOID)e->smmu_gr_va, APPS_SMMU_GR_BYTES); e->smmu_gr_va = NULL; }
 }
 
-static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
-    __atomic_store_n(&e->stop_req, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->irq_pending, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->irq_enabled, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->recovery_armed, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->suspend_armed, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->power_d3, 0, __ATOMIC_RELEASE);
-    e->smmu_restore_pending = FALSE;
-    e->rpmh_on = FALSE;
-    e->rpmh_mask = 0U;
-    klog_reset(&g_IrisLog);
-    klog_str(&g_IrisLog, "=== QcomIris v2.5.0.1-uke (SM7675 Iris v3 / vpu30_2v Hardware Video Codec) ===\r\n");
-
-    e->sess_ops.context         = e;
-    e->sess_ops.send            = sess_send_cb;
-    e->sess_ops.allocate        = sess_alloc_cb;
-    e->sess_ops.release         = sess_rel_cb;
-    e->sess_ops.wait            = sess_wait_cb;
-    e->sess_ops.signal          = sess_signal_cb;
-    e->sess_ops.input_done      = sess_in_done_cb;
-    e->sess_ops.output_done     = sess_out_done_cb;
-    e->sess_ops.settings_change = sess_sc_cb;
-    e->sess_ops.failed          = sess_failed_cb;
-
+static NTSTATUS IrisCompleteHwInit(IRIS_EXT *e) {
     NTSTATUS fail_st = STATUS_UNSUCCESSFUL;
-    NTSTATUS arb_st = UkeArbBridgeConnect(&e->arb, 3000U);
-    klog_str(&g_IrisLog, "IRIS_ARB_CONNECT: st="); klog_hex32(&g_IrisLog, (uint32_t)arb_st);
-    klog_str(&g_IrisLog, " ch="); klog_u32(&g_IrisLog, e->arb.ClientHandle);
-    klog_nl(&g_IrisLog);
-    if (!NT_SUCCESS(arb_st)) {
-        fail_st = arb_st;
-        goto fail;
-    }
 
     PHYSICAL_ADDRESS pa;
     pa.QuadPart = (LONGLONG)QCOM_IRIS_BASE;        e->vpu_va     = (volatile uint8_t *)MmMapIoSpace(pa, QCOM_IRIS_SIZE, MmNonCached);
@@ -2468,37 +2480,23 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
                          (volatile uint32_t *)(base + QCOM_IRIS_QUEUE_BYTES),
                          e->uc_buf.iova + (uint32_t)QCOM_IRIS_QUEUE_BYTES, IRIS_NUM_VPP_PIPE);
 
-    /* Connect GIC_SPI 174 (GSIV 0xCE) from Translated resources */
-    KeInitializeDpc(&e->irq_dpc, IrisIrqDpc, e);
-    KeInitializeEvent(&e->irq_evt, SynchronizationEvent, FALSE);
-    KeInitializeEvent(&e->init_evt, SynchronizationEvent, FALSE);
-    KeInitializeEvent(&e->pm_evt, SynchronizationEvent, FALSE);
-    KeInitializeEvent(&e->core_mutex, SynchronizationEvent, TRUE); /* Signalled = unlocked */
-
+    /* Connect GIC_SPI 174 (GSIV 0xCE) from saved Translated resources */
     NTSTATUS irq_st = STATUS_UNSUCCESSFUL;
-    if (trans && trans->Count >= 1U) {
-        ULONG cnt = trans->List[0].Count;
-        if (cnt > 16U) cnt = 16U;
-        for (ULONG i = 0; i < cnt; i++) {
-            if (trans->List[0].Descs[i].Type == 2U /* CmResourceTypeInterrupt */) {
-                const CM_PARTIAL_DESC_MIN *d = &trans->List[0].Descs[i];
-                IO_CONNECT_INTERRUPT_PARAMETERS p;
-                memset(&p, 0, sizeof(p));
-                p.Version = CONNECT_FULLY_SPECIFIED;
-                p.FullySpecified.PhysicalDeviceObject = e->pdo;
-                p.FullySpecified.InterruptObject = &e->irq_obj;
-                p.FullySpecified.ServiceRoutine = IrisIsr;
-                p.FullySpecified.ServiceContext = e;
-                p.FullySpecified.SynchronizeIrql = (KIRQL)d->u.Interrupt.Level;
-                p.FullySpecified.ShareVector = (d->ShareDisposition == 3U) ? TRUE : FALSE;
-                p.FullySpecified.Vector = d->u.Interrupt.Vector;
-                p.FullySpecified.Irql = (KIRQL)d->u.Interrupt.Level;
-                p.FullySpecified.InterruptMode = (d->Flags & 1U) ? 1U : 0U;
-                p.FullySpecified.ProcessorEnableMask = (KAFFINITY)d->u.Interrupt.Affinity;
-                irq_st = IoConnectInterruptEx(&p);
-                break;
-            }
-        }
+    if (e->has_irq_desc) {
+        IO_CONNECT_INTERRUPT_PARAMETERS p;
+        memset(&p, 0, sizeof(p));
+        p.Version = CONNECT_FULLY_SPECIFIED;
+        p.FullySpecified.PhysicalDeviceObject = e->pdo;
+        p.FullySpecified.InterruptObject = &e->irq_obj;
+        p.FullySpecified.ServiceRoutine = IrisIsr;
+        p.FullySpecified.ServiceContext = e;
+        p.FullySpecified.SynchronizeIrql = (KIRQL)e->irq_level;
+        p.FullySpecified.ShareVector = (e->irq_share == 3U) ? TRUE : FALSE;
+        p.FullySpecified.Vector = e->irq_vector;
+        p.FullySpecified.Irql = (KIRQL)e->irq_level;
+        p.FullySpecified.InterruptMode = (e->irq_flags & 1U) ? 1U : 0U;
+        p.FullySpecified.ProcessorEnableMask = (KAFFINITY)e->irq_affinity;
+        irq_st = IoConnectInterruptEx(&p);
     }
 
     if (!NT_SUCCESS(irq_st)) {
@@ -2539,8 +2537,140 @@ fail:
     klog_str(&g_IrisLog, "IRIS_START: rollback fail_st="); klog_hex32(&g_IrisLog, (uint32_t)fail_st);
     klog_nl(&g_IrisLog);
     klog_flush(&g_IrisLog, g_IrisLogPath);
-    iris_cleanup_hw(e);
     return fail_st;
+}
+
+static VOID IrisArbDeferredInitWork(PDEVICE_OBJECT DeviceObject, PVOID Context) {
+    (void)DeviceObject;
+    IRIS_EXT *e = (IRIS_EXT *)Context;
+    if (!__atomic_load_n(&e->stop_req, __ATOMIC_ACQUIRE) && !e->hw_ready) {
+        if (__atomic_exchange_n(&e->hw_init_started, 1, __ATOMIC_ACQ_REL) == 0) {
+            NTSTATUS arb_st = UkeArbBridgeConnect(&e->arb, 0U);
+            if (NT_SUCCESS(arb_st)) {
+                klog_str(&g_IrisLog, "IRIS_ARB_DEFER_CONNECT: st=0x00000000 ch=");
+                klog_u32(&g_IrisLog, e->arb.ClientHandle);
+                klog_nl(&g_IrisLog);
+                NTSTATUS hw_st = IrisCompleteHwInit(e);
+                if (!NT_SUCCESS(hw_st)) {
+                    UkeArbBridgeDisconnect(&e->arb, TRUE);
+                    __atomic_store_n(&e->hw_init_started, 0, __ATOMIC_RELEASE);
+                }
+            } else {
+                __atomic_store_n(&e->hw_init_started, 0, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    __atomic_store_n(&e->arb_work_queued, 0, __ATOMIC_RELEASE);
+    KeSetEvent(&e->arb_work_idle, IO_NO_INCREMENT, FALSE);
+}
+
+static NTSTATUS IrisArbPnpNotify(PVOID NotificationStructure, PVOID Context) {
+    (void)NotificationStructure;
+    IRIS_EXT *e = (IRIS_EXT *)Context;
+    if (!e || __atomic_load_n(&e->stop_req, __ATOMIC_ACQUIRE) || e->hw_ready || !e->arb_workitem) {
+        return STATUS_SUCCESS;
+    }
+    if (__atomic_exchange_n(&e->arb_work_queued, 1, __ATOMIC_ACQ_REL) == 0) {
+        KeClearEvent(&e->arb_work_idle);
+        IoQueueWorkItem(e->arb_workitem, IrisArbDeferredInitWork, IRIS_WORK_QUEUE_DELAYED, e);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
+    __atomic_store_n(&e->stop_req, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->irq_pending, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->irq_enabled, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->recovery_armed, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->suspend_armed, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->power_d3, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->arb_work_queued, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->hw_init_started, 0, __ATOMIC_RELEASE);
+    e->smmu_restore_pending = FALSE;
+    e->rpmh_on = FALSE;
+    e->rpmh_mask = 0U;
+    e->has_irq_desc = FALSE;
+    klog_reset(&g_IrisLog);
+    klog_str(&g_IrisLog, "=== QcomIris v2.5.0.4-uke (SM7675 Iris v3 / vpu30_2v Hardware Video Codec) ===\r\n");
+
+    e->sess_ops.context         = e;
+    e->sess_ops.send            = sess_send_cb;
+    e->sess_ops.allocate        = sess_alloc_cb;
+    e->sess_ops.release         = sess_rel_cb;
+    e->sess_ops.wait            = sess_wait_cb;
+    e->sess_ops.signal          = sess_signal_cb;
+    e->sess_ops.input_done      = sess_in_done_cb;
+    e->sess_ops.output_done     = sess_out_done_cb;
+    e->sess_ops.settings_change = sess_sc_cb;
+    e->sess_ops.failed          = sess_failed_cb;
+
+    KeInitializeDpc(&e->irq_dpc, IrisIrqDpc, e);
+    KeInitializeEvent(&e->irq_evt, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&e->init_evt, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&e->pm_evt, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&e->core_mutex, SynchronizationEvent, TRUE); /* Signalled = unlocked */
+    KeInitializeEvent(&e->arb_work_idle, IRIS_NOTIFICATION_EVENT, TRUE);
+    e->arb_work_idle_init = TRUE;
+
+    if (trans && trans->Count >= 1U) {
+        ULONG cnt = trans->List[0].Count;
+        if (cnt > 16U) cnt = 16U;
+        for (ULONG i = 0; i < cnt; i++) {
+            if (trans->List[0].Descs[i].Type == 2U /* CmResourceTypeInterrupt */) {
+                const CM_PARTIAL_DESC_MIN *d = &trans->List[0].Descs[i];
+                e->has_irq_desc = TRUE;
+                e->irq_share    = d->ShareDisposition;
+                e->irq_flags    = d->Flags;
+                e->irq_level    = d->u.Interrupt.Level;
+                e->irq_vector   = d->u.Interrupt.Vector;
+                e->irq_affinity = (ULONG_PTR)d->u.Interrupt.Affinity;
+                break;
+            }
+        }
+    }
+
+    /* Non-blocking instant check: NEVER sleep on the PnP start thread, which would
+     * deadlock uke_soc_arb (ROOT\SYSTEM\0001) during SMSSInit boot! */
+    NTSTATUS arb_st = UkeArbBridgeConnect(&e->arb, 0U);
+    klog_str(&g_IrisLog, "IRIS_ARB_CONNECT: st="); klog_hex32(&g_IrisLog, (uint32_t)arb_st);
+    klog_str(&g_IrisLog, " ch="); klog_u32(&g_IrisLog, e->arb.ClientHandle);
+    klog_nl(&g_IrisLog);
+    if (NT_SUCCESS(arb_st)) {
+        __atomic_store_n(&e->hw_init_started, 1, __ATOMIC_RELEASE);
+        NTSTATUS hw_st = IrisCompleteHwInit(e);
+        if (!NT_SUCCESS(hw_st)) {
+            iris_cleanup_hw(e);
+            return hw_st;
+        }
+        return STATUS_SUCCESS;
+    }
+
+    /* uke_soc_arb not up yet: register an event-driven PnP device-interface
+     * notification (ZERO polling) and return STATUS_SUCCESS immediately. */
+    e->arb_workitem = IoAllocateWorkItem(e->fdo);
+    if (!e->arb_workitem) {
+        klog_str(&g_IrisLog, "IRIS_ARB_DEFER: IoAllocateWorkItem failed\r\n");
+        klog_flush(&g_IrisLog, g_IrisLogPath);
+        iris_cleanup_hw(e);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    NTSTATUS nst = IoRegisterPlugPlayNotification(
+        IRIS_EVENT_CAT_DEVICE_INTERFACE_CHANGE,
+        IRIS_PNPNOTIFY_INCLUDE_EXISTING,
+        (PVOID)&UKE_BRIDGE_DEVIF_SOC_ARB_GUID,
+        e->fdo->DriverObject,
+        IrisArbPnpNotify,
+        e,
+        &e->arb_pnp_notif
+    );
+    klog_str(&g_IrisLog, "IRIS_ARB_DEFER: notif_st="); klog_hex32(&g_IrisLog, (uint32_t)nst);
+    klog_nl(&g_IrisLog);
+    klog_flush(&g_IrisLog, g_IrisLogPath);
+    if (!NT_SUCCESS(nst)) {
+        iris_cleanup_hw(e);
+        return nst;
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS IrisPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
