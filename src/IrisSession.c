@@ -67,7 +67,7 @@ static const struct cap_def enc_caps[] = {
     {QcomIrisCapPrependSpsPpsToIdr, 0, 1, 0, 0, 0, SetNone},
     {QcomIrisCapBitrate, 1, BITRATE_MAX, 20000000, HFI_PROP_TOTAL_BITRATE, OUT | IN | DYN, SetBitrateGen2},
     {QcomIrisCapBitratePeak, 1, BITRATE_MAX, 20000000, HFI_PROP_TOTAL_PEAK_BITRATE, OUT | IN | DYN, SetPeakBitrate},
-    {QcomIrisCapBitrateMode, 0, 1, 0, HFI_PROP_RATE_CONTROL, OUT | MENU, SetBitrateModeGen2},
+    {QcomIrisCapBitrateMode, 0, 2, 0, HFI_PROP_RATE_CONTROL, OUT | MENU, SetBitrateModeGen2},
     {QcomIrisCapTimeDeltaBasedRc, 0, 1, 0, HFI_PROP_TIME_DELTA_BASED_RATE_CONTROL, OUT, SetTimeDeltaRc},
     {QcomIrisCapFrameSkipMode, 0, 2, 0, 0, OUT | MENU, SetNone},
     {QcomIrisCapFrameRcEnable, 0, 1, 1, 0, 0, SetNone},
@@ -1008,12 +1008,14 @@ int qcom_iris_encoder_set_format(struct qcom_iris_session *s, uint32_t w, uint32
 int qcom_iris_encoder_configure(struct qcom_iris_session *s, const struct qcom_iris_enc_config *cfg)
 {
     if (!s || !s->encoder || !cfg) return -EINVAL_;
-    if (cfg->width < 64u || cfg->height < 64u || cfg->width > 4096u || cfg->height > 2304u ||
+    const uint32_t max_dim = cfg->width > cfg->height ? cfg->width : cfg->height;
+    const uint32_t min_dim = cfg->width < cfg->height ? cfg->width : cfg->height;
+    if (min_dim < 64u || max_dim > 4096u || min_dim > 2304u ||
         (cfg->width & 1u) || (cfg->height & 1u))
         return -EINVAL_;
     const uint32_t fps = cfg->frame_rate ? cfg->frame_rate : 30u;
     if (fps > 120u) return -EINVAL_;
-    if (cfg->bitrate_mode > QcomIrisBitrateModeCbr) return -EINVAL_;
+    if (cfg->bitrate_mode > QcomIrisBitrateModeCq) return -EINVAL_;
     if (cfg->is_p010 && h264(s)) return -EINVAL_;
     if (cfg->profile != ~0u) {
         if (h264(s)) {

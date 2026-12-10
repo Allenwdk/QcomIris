@@ -52,6 +52,7 @@ int qcom_iris_mmu_map_device(struct qcom_iris_mmu *, uint32_t iova, uint64_t phy
 int qcom_iris_mmu_unmap(struct qcom_iris_mmu *, uint32_t iova, uint64_t bytes);
 /* Disables the bank (the streams are unrouted first); the table pages stay the caller's until it frees them. */
 int qcom_iris_mmu_disable(struct qcom_iris_mmu *);
+void qcom_iris_mmu_reset_poison(struct qcom_iris_mmu *);
 void qcom_iris_mmu_free(struct qcom_iris_mmu *);
 #ifdef __cplusplus
 }

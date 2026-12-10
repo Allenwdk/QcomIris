@@ -132,6 +132,8 @@ ArmSmmu4KStatus ArmSmmu4KLiveMapContextBatchExclusive(const ArmSmmu4KIo *,unsign
     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,
     const ArmSmmu4KLiveVisibility *,const ArmSmmu4KRange *changes,size_t change_count,
     unsigned poll_budget,ArmSmmu4KLiveResult *);
+/* Clear poison after caller has quiesced masters and re-programmed/reset the context bank (e.g. D0 resume). */
+void ArmSmmu4KLiveResetPoison(ArmSmmu4KLiveState *);
 #ifdef __cplusplus
 }
 #endif

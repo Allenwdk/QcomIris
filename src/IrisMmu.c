@@ -210,6 +210,13 @@ int qcom_iris_mmu_disable(struct qcom_iris_mmu *m)
     return 0;
 }
 
+void qcom_iris_mmu_reset_poison(struct qcom_iris_mmu *m)
+{
+    if (!m) return;
+    m->poisoned = false;
+    ArmSmmu4KLiveResetPoison(&m->state);
+}
+
 void qcom_iris_mmu_free(struct qcom_iris_mmu *m)
 {
     if (m->ranges) m->memory.release(m->memory.context, m->ranges, m->capacity * sizeof *m->ranges);

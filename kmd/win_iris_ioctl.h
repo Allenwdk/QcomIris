@@ -40,6 +40,7 @@
 /* Encoder rate control modes (matching V4L2/HFI Gen2 QcomIrisBitrateMode*) */
 #define IRIS_ENC_RC_VBR                 0U  /* HFI_RC_VBR_CFR */
 #define IRIS_ENC_RC_CBR                 1U  /* HFI_RC_CBR_CFR */
+#define IRIS_ENC_RC_CQ                  2U  /* HFI_RC_CQ */
 
 /* Sentinel for "use codec default" on profile / level fields */
 #define IRIS_ENC_DEFAULT_PARAM          0xFFFFFFFFU

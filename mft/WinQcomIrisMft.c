@@ -1107,6 +1107,12 @@ static HRESULT WINAPI Mft_GetOutputAvailableType(IrisMft *s, DWORD id, DWORD idx
     return S_OK;
 }
 
+static int iris_dim_valid(uint32_t w, uint32_t h) {
+    uint32_t min_d = (w < h) ? w : h;
+    uint32_t max_d = (w > h) ? w : h;
+    return (min_d >= 64U && max_d <= 4096U && min_d <= 2304U) ? 1 : 0;
+}
+
 static HRESULT WINAPI Mft_SetInputType(IrisMft *s, DWORD id, IMFMediaType *mt, DWORD flags) {
     if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
     if (!mt) {
@@ -1134,7 +1140,7 @@ static HRESULT WINAPI Mft_SetInputType(IrisMft *s, DWORD id, IMFMediaType *mt, D
         w = (uint32_t)(fsz >> 32);
         h = (uint32_t)(fsz & 0xFFFFFFFFU);
     }
-    if (w < 64U || h < 64U || w > 4096U || h > 2304U) return MF_E_INVALIDMEDIATYPE;
+    if (!iris_dim_valid(w, h)) return MF_E_INVALIDMEDIATYPE;
     if (flags & 1U /* MFT_SET_TYPE_TEST_ONLY */) return S_OK;
 
     iris_mft_close_session(s);
@@ -1553,6 +1559,11 @@ typedef struct IrisEncMft {
     uint8_t *out_bs;
     size_t   out_bs_cap;
     uint32_t out_bs_len;
+    QcomD3d11Texture2D *staging_tex;
+    QcomD3d11Device    *staging_dev;
+    uint32_t staging_w;
+    uint32_t staging_h;
+    uint32_t staging_fmt;
 } IrisEncMft;
 
 static int enc_subtype_to_codec(const GUID *sub, uint32_t *out_codec) {
@@ -1609,6 +1620,17 @@ static uint32_t enc_map_mf_level(uint32_t codec, uint32_t mf_lvl) {
         }
     }
     return IRIS_ENC_DEFAULT_PARAM;
+}
+
+static void iris_enc_mft_release_staging(IrisEncMft *self) {
+    if (self->staging_tex) {
+        self->staging_tex->lpVtbl->Release(self->staging_tex);
+        self->staging_tex = NULL;
+    }
+    self->staging_dev = NULL;
+    self->staging_w   = 0U;
+    self->staging_h   = 0U;
+    self->staging_fmt = 0U;
 }
 
 static void iris_enc_mft_close_session(IrisEncMft *self) {
@@ -1709,6 +1731,7 @@ static ULONG WINAPI EncMft_Release(IrisMft *raw) {
     long c = __atomic_sub_fetch(&self->ref_cnt, 1, __ATOMIC_ACQ_REL);
     if (c == 0) {
         iris_enc_mft_close_session(self);
+        iris_enc_mft_release_staging(self);
         mft_dev_close(self->h_dev);
         if (self->dxgi_mgr) self->dxgi_mgr->lpVtbl->Release(self->dxgi_mgr);
         if (self->attrs) self->attrs->lpVtbl->Release(self->attrs);
@@ -1836,7 +1859,9 @@ static HRESULT WINAPI EncCodecApi_SetValue(void *pApi, const GUID *api, IRIS_VAR
     if (guid_eq(api, &CODECAPI_AVEncCommonRateControlMode_g)) {
         if (!var_get_u32(val, &u) || u > 6U) return E_INVALIDARG;
         s->rc_mode_mf   = u;
-        s->bitrate_mode = (u == 0U /* CBR */) ? IRIS_ENC_RC_CBR : IRIS_ENC_RC_VBR;
+        if (u == 0U /* CBR */)          s->bitrate_mode = IRIS_ENC_RC_CBR;
+        else if (u == 3U /* Quality */) s->bitrate_mode = IRIS_ENC_RC_CQ;
+        else                            s->bitrate_mode = IRIS_ENC_RC_VBR;
         if (s->configured) s->configured = 0;
         return S_OK;
     }
@@ -2015,7 +2040,7 @@ static HRESULT WINAPI EncMft_GetOutputAvailableType(IrisMft *raw, DWORD id, DWOR
 static HRESULT WINAPI EncMft_SetOutputType(IrisMft *raw, DWORD id, IMFMediaType *mt, DWORD flags) {
     IrisEncMft *s = (IrisEncMft *)raw;
     if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
-    if (!mt) { s->out_type_set = 0; iris_enc_mft_close_session(s); return S_OK; }
+    if (!mt) { s->out_type_set = 0; iris_enc_mft_release_staging(s); iris_enc_mft_close_session(s); return S_OK; }
     GUID maj, sub;
     if (mt->lpVtbl->GetGUID(mt, &MF_MT_MAJOR_TYPE_g, &maj) < 0 || !guid_eq(&maj, &MFMediaType_Video_g))
         return MF_E_INVALIDMEDIATYPE;
@@ -2030,8 +2055,9 @@ static HRESULT WINAPI EncMft_SetOutputType(IrisMft *raw, DWORD id, IMFMediaType 
         w = (uint32_t)(fsz >> 32);
         h = (uint32_t)(fsz & 0xFFFFFFFFU);
     }
-    if (w < 64U || h < 64U || w > 4096U || h > 2304U || (w & 1U) || (h & 1U)) return MF_E_INVALIDMEDIATYPE;
+    if (!iris_dim_valid(w, h) || (w & 1U) || (h & 1U)) return MF_E_INVALIDMEDIATYPE;
     if (flags & 1U /* MFT_SET_TYPE_TEST_ONLY */) return S_OK;
+    iris_enc_mft_release_staging(s);
     iris_enc_mft_close_session(s);
     s->codec  = codec;
     s->width  = w;
@@ -2066,6 +2092,7 @@ static HRESULT WINAPI EncMft_SetInputType(IrisMft *raw, DWORD id, IMFMediaType *
         s->in_type_set = 0;
         s->in_is_p010 = 0;
         s->in_is_planar420 = 0;
+        iris_enc_mft_release_staging(s);
         iris_enc_mft_close_session(s);
         return S_OK;
     }
@@ -2090,9 +2117,10 @@ static HRESULT WINAPI EncMft_SetInputType(IrisMft *raw, DWORD id, IMFMediaType *
         w = (uint32_t)(fsz >> 32);
         h = (uint32_t)(fsz & 0xFFFFFFFFU);
     }
-    if (w < 64U || h < 64U || w > 4096U || h > 2304U || (w & 1U) || (h & 1U)) return MF_E_INVALIDMEDIATYPE;
+    if (!iris_dim_valid(w, h) || (w & 1U) || (h & 1U)) return MF_E_INVALIDMEDIATYPE;
     if (flags & 1U) return S_OK;
     if (s->in_is_p010 != is_p010 || s->width != w || s->height != h) {
+        iris_enc_mft_release_staging(s);
         iris_enc_mft_close_session(s);
     }
     int prev_p010 = s->in_is_p010;
@@ -2223,25 +2251,37 @@ static HRESULT enc_read_yuv_from_sample(IrisEncMft *s, IMFSample *sample,
 
                     int direct_map = (desc.Usage == QCOM_D3D11_USAGE_STAGING &&
                                       (desc.CPUAccessFlags & QCOM_D3D11_CPU_ACCESS_READ) != 0U);
-                    QcomD3d11Texture2D *staging = NULL;
                     QcomD3d11Texture2D *map_tex = direct_map ? tex : NULL;
                     UINT32 map_sub = direct_map ? subres : 0U;
                     if (!direct_map && dev->lpVtbl->CreateTexture2D && ctx->lpVtbl->CopySubresourceRegion) {
-                        QCOM_D3D11_TEXTURE2D_DESC sdesc = desc;
-                        sdesc.Width              = tex_w;
-                        sdesc.Height             = tex_h;
-                        sdesc.MipLevels          = 1U;
-                        sdesc.ArraySize          = 1U;
-                        sdesc.Format             = desc.Format ? desc.Format : (s->in_is_p010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12);
-                        sdesc.SampleDesc_Count   = 1U;
-                        sdesc.SampleDesc_Quality = 0U;
-                        sdesc.Usage              = QCOM_D3D11_USAGE_STAGING;
-                        sdesc.BindFlags          = 0U;
-                        sdesc.CPUAccessFlags     = QCOM_D3D11_CPU_ACCESS_READ;
-                        sdesc.MiscFlags          = 0U;
-                        if (dev->lpVtbl->CreateTexture2D(dev, &sdesc, NULL, &staging) >= 0 && staging) {
-                            ctx->lpVtbl->CopySubresourceRegion(ctx, staging, 0U, 0U, 0U, 0U, tex, subres, NULL);
-                            map_tex = staging;
+                        uint32_t want_fmt = desc.Format ? desc.Format : (s->in_is_p010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12);
+                        if (!s->staging_tex || s->staging_dev != dev ||
+                            s->staging_w != tex_w || s->staging_h != tex_h || s->staging_fmt != want_fmt) {
+                            iris_enc_mft_release_staging(s);
+                            QCOM_D3D11_TEXTURE2D_DESC sdesc = desc;
+                            sdesc.Width              = tex_w;
+                            sdesc.Height             = tex_h;
+                            sdesc.MipLevels          = 1U;
+                            sdesc.ArraySize          = 1U;
+                            sdesc.Format             = want_fmt;
+                            sdesc.SampleDesc_Count   = 1U;
+                            sdesc.SampleDesc_Quality = 0U;
+                            sdesc.Usage              = QCOM_D3D11_USAGE_STAGING;
+                            sdesc.BindFlags          = 0U;
+                            sdesc.CPUAccessFlags     = QCOM_D3D11_CPU_ACCESS_READ;
+                            sdesc.MiscFlags          = 0U;
+                            if (dev->lpVtbl->CreateTexture2D(dev, &sdesc, NULL, &s->staging_tex) >= 0 && s->staging_tex) {
+                                s->staging_dev = dev;
+                                s->staging_w   = tex_w;
+                                s->staging_h   = tex_h;
+                                s->staging_fmt = want_fmt;
+                            } else {
+                                s->staging_tex = NULL;
+                            }
+                        }
+                        if (s->staging_tex) {
+                            ctx->lpVtbl->CopySubresourceRegion(ctx, s->staging_tex, 0U, 0U, 0U, 0U, tex, subres, NULL);
+                            map_tex = s->staging_tex;
                         }
                     }
 
@@ -2275,7 +2315,6 @@ static HRESULT enc_read_yuv_from_sample(IrisEncMft *s, IMFSample *sample,
                             hr = E_FAIL;
                         }
                     }
-                    if (staging) staging->lpVtbl->Release(staging);
                 } else if (!s->io_buf) {
                     hr = E_OUTOFMEMORY;
                 }
@@ -2388,6 +2427,7 @@ static HRESULT enc_read_yuv_from_sample(IrisEncMft *s, IMFSample *sample,
 static HRESULT WINAPI EncMft_ProcessMessage(IrisMft *raw, DWORD msg, uintptr_t param) {
     IrisEncMft *s = (IrisEncMft *)raw;
     if (msg == QCOM_MFT_MESSAGE_SET_D3D_MANAGER) {
+        iris_enc_mft_release_staging(s);
         return mft_set_d3d_manager(&s->dxgi_mgr, param);
     }
     if (msg == 0U /* MFT_MESSAGE_COMMAND_FLUSH */) {

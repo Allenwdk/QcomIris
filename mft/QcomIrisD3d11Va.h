@@ -389,13 +389,17 @@ static HRESULT WINAPI D3d11Dev_CheckVideoDecoderFormat(QcomIrisD3d11VideoDevice 
     *pSupported = iris_d3d11_format_supported(pProfile, dxgiFmt) ? 1 : 0;
     return S_OK;
 }
+static int iris_d3d11_dim_valid(uint32_t w, uint32_t h) {
+    uint32_t mx = (w > h) ? w : h;
+    uint32_t mn = (w < h) ? w : h;
+    return mn >= 64U && mx <= 4096U && mn <= 2304U;
+}
 static HRESULT WINAPI D3d11Dev_GetVideoDecoderConfigCount(QcomIrisD3d11VideoDevice *self,
                                                           const QCOM_D3D11_VIDEO_DECODER_DESC *pDesc, UINT32 *pCount) {
     (void)self;
     if (!pDesc || !pCount) return E_POINTER;
     if (!iris_d3d11_format_supported(&pDesc->Guid, pDesc->OutputFormat) ||
-        pDesc->SampleWidth < 64U || pDesc->SampleHeight < 64U ||
-        pDesc->SampleWidth > 4096U || pDesc->SampleHeight > 2304U) {
+        !iris_d3d11_dim_valid(pDesc->SampleWidth, pDesc->SampleHeight)) {
         *pCount = 0U;
         return S_OK;
     }
@@ -408,8 +412,7 @@ static HRESULT WINAPI D3d11Dev_GetVideoDecoderConfig(QcomIrisD3d11VideoDevice *s
     (void)self;
     if (!pDesc || !pConfig) return E_POINTER;
     if (idx != 0U || !iris_d3d11_format_supported(&pDesc->Guid, pDesc->OutputFormat)) return E_INVALIDARG;
-    if (pDesc->SampleWidth < 64U || pDesc->SampleHeight < 64U ||
-        pDesc->SampleWidth > 4096U || pDesc->SampleHeight > 2304U) return E_INVALIDARG;
+    if (!iris_d3d11_dim_valid(pDesc->SampleWidth, pDesc->SampleHeight)) return E_INVALIDARG;
     memset(pConfig, 0, sizeof(*pConfig));
     pConfig->guidConfigBitstreamEncryption = DXVA_NoEncrypt_g;
     pConfig->guidConfigMBcontrolEncryption = DXVA_NoEncrypt_g;
@@ -428,8 +431,7 @@ static HRESULT WINAPI D3d11Dev_CreateVideoDecoder(QcomIrisD3d11VideoDevice *self
     if (!iris_d3d11_profile_to_codec(&pDesc->Guid, &codec, NULL) ||
         !iris_d3d11_format_supported(&pDesc->Guid, pDesc->OutputFormat))
         return E_INVALIDARG;
-    if (pDesc->SampleWidth < 64U || pDesc->SampleHeight < 64U ||
-        pDesc->SampleWidth > 4096U || pDesc->SampleHeight > 2304U)
+    if (!iris_d3d11_dim_valid(pDesc->SampleWidth, pDesc->SampleHeight))
         return E_INVALIDARG;
 
     HANDLE h_dev = mft_dev_open();

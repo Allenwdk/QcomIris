@@ -79,6 +79,10 @@ DLLIMPORT BOOLEAN   NTAPI KeSynchronizeExecution(PKINTERRUPT Interrupt,
                                                  PKSYNCHRONIZE_ROUTINE SynchronizeRoutine,
                                                  PVOID SynchronizeContext);
 DLLIMPORT KIRQL     NTAPI KeGetCurrentIrql(VOID);
+DLLIMPORT VOID      NTAPI RtlCopyMemory(PVOID Destination, const VOID *Source, SIZE_T Length);
+DLLIMPORT VOID      NTAPI RtlMoveMemory(PVOID Destination, const VOID *Source, SIZE_T Length);
+DLLIMPORT VOID      NTAPI RtlZeroMemory(PVOID Destination, SIZE_T Length);
+DLLIMPORT VOID      NTAPI RtlFillMemory(PVOID Destination, SIZE_T Length, UCHAR Fill);
 
 #define IRIS_POOL_TAG               0x53495249U /* 'IRIS' */
 #define PA_APPS_SMMU                0x15000000ULL
@@ -125,24 +129,19 @@ static const struct {
 #define MAX_OUTPUT_BUFS             24U
 #define MAX_SESSIONS                16U
 
-/* Freestanding libc shims required by clang + kits */
+/* Freestanding libc shims backed by optimized ntoskrnl Rtl*Memory routines */
 void *memset(void *dst, int v, size_t n) {
-    uint8_t *p = (uint8_t *)dst;
-    for (size_t i = 0; i < n; i++) p[i] = (uint8_t)v;
+    if (n == 0U) return dst;
+    if (v == 0) RtlZeroMemory(dst, n);
+    else        RtlFillMemory(dst, n, (UCHAR)v);
     return dst;
 }
 void *memcpy(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    if (n > 0U) RtlCopyMemory(dst, src, n);
     return dst;
 }
 void *memmove(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else if (d > s) {
-        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
-    }
+    if (n > 0U) RtlMoveMemory(dst, src, n);
     return dst;
 }
 int memcmp(const void *a, const void *b, size_t n) {
@@ -180,6 +179,18 @@ static void clean_to_poc(const volatile void *addr, size_t len) {
     uintptr_t end = (uintptr_t)addr + len;
     for (; p < end; p += line) {
         __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static void invalidate_to_poc(const volatile void *addr, size_t len) {
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    uintptr_t line = (uintptr_t)4U << ((ctr >> 16) & 0xFU);
+    if (line < 16U) line = 64U;
+    uintptr_t p = (uintptr_t)addr & ~(line - 1U);
+    uintptr_t end = (uintptr_t)addr + len;
+    for (; p < end; p += line) {
+        __asm__ volatile("dc ivac, %0" :: "r"(p) : "memory");
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
@@ -854,7 +865,6 @@ static int cb_power_on_ctrl(void *ctx) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
     if (!iris_set_rpmh(e, TRUE)) return -5;
     if (!sm7675_video_cc_configure(&e->cc_io, &e->cc_state, IRIS_MVS0_HZ) ||
-        e->cc_state.mvs0_div != 3U ||
         !sm7675_video_cc_controller_on(&e->cc_io, &e->cc_state)) {
         e->videocc_fail = e->cc_state.failed_step | (e->cc_state.failed_value << 8);
         (void)iris_set_rpmh(e, FALSE);
@@ -1060,8 +1070,7 @@ static VOID IrisIrqWorker(PVOID Ctx) {
 static int iris_smmu_resume_restore(IRIS_EXT *e) {
     if (!e->smmu_cb_va || !e->smmu_gr_va) return -5;
     /* Clear any transient poison from prior D3/power loss before restoring context bank. */
-    e->mmu.poisoned = false;
-    e->mmu.state.poisoned = 0U;
+    qcom_iris_mmu_reset_poison(&e->mmu);
     const uint32_t slots[2] = {e->smmu_grant.SmrIdx, e->smmu_extra_smr};
 
     for (unsigned i = 0; i < 2U; ++i) {
@@ -1289,6 +1298,7 @@ static void sess_out_done_cb(void *ctx, struct qcom_iris_session *s, const struc
             } else if (f->index < us->out_buf_count && us->out_bufs[f->index].va &&
                        !us->drc_pending && s->state == QcomIrisStreaming) {
                 /* FIFO full safety: immediately return buffer to VPU so it never leaks */
+                if (!s->encoder) invalidate_to_poc(us->out_bufs[f->index].va, us->out_bufs[f->index].bytes);
                 if (qcom_iris_session_queue_output(s, f->index, us->out_bufs[f->index].iova, us->out_bufs[f->index].bytes) == 0)
                     us->out_buf_in_hw[f->index] = TRUE;
             }
@@ -1297,6 +1307,7 @@ static void sess_out_done_cb(void *ctx, struct qcom_iris_session *s, const struc
             if (!us->drc_pending && !(f->hfi_flags & (HFI_BUF_FW_FLAG_PSC_LAST | HFI_BUF_FW_FLAG_LAST)) &&
                 f->index < us->out_buf_count && us->out_bufs[f->index].va &&
                 s->state == QcomIrisStreaming) {
+                if (!s->encoder) invalidate_to_poc(us->out_bufs[f->index].va, us->out_bufs[f->index].bytes);
                 if (qcom_iris_session_queue_output(s, f->index, us->out_bufs[f->index].iova, us->out_bufs[f->index].bytes) == 0)
                     us->out_buf_in_hw[f->index] = TRUE;
             }
@@ -1411,6 +1422,7 @@ static int iris_apply_output_reconfig(IRIS_EXT *e, IRIS_USER_SESSION *us) {
     }
 
     for (uint32_t i = 0; i < cnt; i++) {
+        invalidate_to_poc(tmp_out[i].va, tmp_out[i].bytes);
         rc = qcom_iris_session_queue_output(&us->sess, i, tmp_out[i].iova, tmp_out[i].bytes);
         if (rc != 0) {
             (void)qcom_iris_session_stop(&us->sess, false);
@@ -1591,7 +1603,7 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
         memset(r, 0, sizeof(*r));
         r->abi_version       = WIN_IRIS_ABI_VERSION;
         r->core_state        = (uint32_t)e->core.state;
-        r->codec_mask        = WIN_IRIS_CODEC_MASK_ALL;
+        r->codec_mask        = WIN_IRIS_CODEC_MASK_ALL & ~(1U << WIN_IRIS_CODEC_AV1);
         r->smmu_bank         = e->smmu_cb_idx;
         r->smmu_asid         = e->smmu_asid;
         r->output_bits       = e->mmu.arena.config.output_bits;
@@ -1684,23 +1696,16 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
         }
         WIN_IRIS_DECODE_REQ req = *(const WIN_IRIS_DECODE_REQ *)buf;
         if (in_len < sizeof(req) || req.in_bytes > in_len - sizeof(req)) { st = STATUS_INVALID_PARAMETER; break; }
-        uint8_t *in_copy = NULL;
-        if (req.in_bytes > 0U) {
-            in_copy = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, req.in_bytes, IRIS_POOL_TAG);
-            if (!in_copy) { st = STATUS_INSUFFICIENT_RESOURCES; break; }
-            memcpy(in_copy, (const uint8_t *)buf + sizeof(WIN_IRIS_DECODE_REQ), req.in_bytes);
-        }
 
         WIN_IRIS_DECODE_RESP *resp = (WIN_IRIS_DECODE_RESP *)buf;
-        memset(resp, 0, sizeof(*resp));
         ULONG max_pix = out_len - (ULONG)sizeof(WIN_IRIS_DECODE_RESP);
 
         iris_lock(e);
         if (req.session_handle == 0U || req.session_handle > MAX_SESSIONS ||
             !e->sessions[req.session_handle - 1U] || e->sessions[req.session_handle - 1U]->closing) {
+            memset(resp, 0, sizeof(*resp));
             resp->status = -22;
             iris_unlock(e);
-            if (in_copy) ExFreePoolWithTag(in_copy, IRIS_POOL_TAG);
             info = sizeof(WIN_IRIS_DECODE_RESP);
             break;
         }
@@ -1742,7 +1747,7 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                     rc = iris_dma_alloc(e, want_sz, 4096U, &us->in_bufs[in_idx]);
                 }
                 if (rc == 0) {
-                    memcpy(us->in_bufs[in_idx].va, in_copy, req.in_bytes);
+                    memcpy(us->in_bufs[in_idx].va, (const uint8_t *)buf + sizeof(WIN_IRIS_DECODE_REQ), req.in_bytes);
                     clean_to_poc(us->in_bufs[in_idx].va, (req.in_bytes + 4095U) & ~4095U);
                     us->in_buf_busy[in_idx] = TRUE;
                     rc = qcom_iris_session_queue_input(&us->sess, in_idx,
@@ -1826,6 +1831,7 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
         BOOLEAN  buf_too_small   = (has_peek && min_yuv_bytes > 0U && max_pix < min_yuv_bytes);
         BOOLEAN  have_out        = (has_peek && !buf_too_small) ? us_fifo_pop(us, &out_f) : FALSE;
 
+        memset(resp, 0, sizeof(*resp));
         if (us->failed_flag) {
             resp->status = -(int32_t)(us->fail_hfi_err ? us->fail_hfi_err : 5U);
             info = sizeof(WIN_IRIS_DECODE_RESP);
@@ -1853,13 +1859,14 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                 if (got == 0U || got > us->out_bufs[idx].bytes) got = us->sc_info.output_size;
                 if (got > us->out_bufs[idx].bytes) got = us->out_bufs[idx].bytes;
                 if (got > max_pix) got = max_pix;
-                clean_to_poc(us->out_bufs[idx].va, (got + 4095U) & ~4095U);
+                invalidate_to_poc(us->out_bufs[idx].va, (got + 4095U) & ~4095U);
                 if (got > 0U) {
                     memcpy((uint8_t *)buf + sizeof(WIN_IRIS_DECODE_RESP), us->out_bufs[idx].va, got);
                 }
                 /* Re-queue output buffer back to hardware unless draining out for mid-stream DRC */
                 if (!us->drc_pending && us->out_started && !us->out_buf_in_hw[idx] &&
                     us->sess.state == QcomIrisStreaming) {
+                    invalidate_to_poc(us->out_bufs[idx].va, us->out_bufs[idx].bytes);
                     if (qcom_iris_session_queue_output(&us->sess, idx, us->out_bufs[idx].iova, us->out_bufs[idx].bytes) == 0)
                         us->out_buf_in_hw[idx] = TRUE;
                 }
@@ -1892,7 +1899,6 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
         }
         iris_session_release_locked(e, us);
         iris_unlock(e);
-        if (in_copy) ExFreePoolWithTag(in_copy, IRIS_POOL_TAG);
         break;
     }
     case IOCTL_IRIS_FLUSH_DRAIN: {
@@ -1917,6 +1923,7 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                     uint32_t idx = dropped.index;
                     if (idx < us->out_buf_count && us->out_bufs[idx].va && !us->out_buf_in_hw[idx] &&
                         us->sess.state == QcomIrisStreaming && !us->drc_pending) {
+                        if (!us->is_encoder) invalidate_to_poc(us->out_bufs[idx].va, us->out_bufs[idx].bytes);
                         if (qcom_iris_session_queue_output(&us->sess, idx, us->out_bufs[idx].iova, us->out_bufs[idx].bytes) == 0)
                             us->out_buf_in_hw[idx] = TRUE;
                     }

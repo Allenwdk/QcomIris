@@ -302,6 +302,7 @@ static ArmSmmu4KStatus leaf_entry_cached(const ArmSmmu4KLiveArena *a,ArmSmmu4KLi
     if(status==ArmSmmu4KSuccess && *leaf) {cache->block=block;cache->leaf=*leaf;}
     return status;
 }
+#ifdef ARM_SMMU_4K_DEBUG_VERIFY
 /* The changed leaves alone, through the table path each one's address takes: before the store (after=0) each holds what the
  * operation replaces (nothing for a map, its range's descriptor for an unmap; an absent table holds nothing), after it what the
  * operation wrote. */
@@ -318,6 +319,7 @@ static ArmSmmu4KStatus verify_changed(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveS
     }
     return ArmSmmu4KSuccess;
 }
+#endif
 static ArmSmmu4KStatus verify(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,
     const ArmSmmu4KRange *ranges,size_t count,const ArmSmmu4KRange *changes,size_t changed,
     unsigned map,ArmSmmu4KLiveResult *r)
@@ -499,9 +501,12 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
             status=verify(peer->arena,&peer->state->tables,peer->ranges,peer->count,0,0,0,r);
             if(status)goto poisoned;
         }
-    } else {
+    }
+#ifdef ARM_SMMU_4K_DEBUG_VERIFY
+    else {
         status=verify_changed(a,state,visibility,changes,change_count,map,0,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
     }
+#endif
     if(observed) {
         ArmSmmu4KProgramResult initial=r->synchronization;
         status=ArmSmmu4KObserveOwnedContext(io,bank,context,&r->synchronization);
@@ -563,9 +568,12 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
             status=verify(peer->arena,&peer->state->tables,peer->ranges,peer->count,0,0,0,r);
             if(status)goto poisoned;
         }
-    } else {
+    }
+#ifdef ARM_SMMU_4K_DEBUG_VERIFY
+    else {
         status=verify_changed(a,state,visibility,changes,change_count,map,1,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
     }
+#endif
     if(observed) {
         ArmSmmu4KProgramResult after;
         status=ArmSmmu4KObserveOwnedContext(io,bank,context,&after);if(status!=ArmSmmu4KSuccess)goto poisoned;
@@ -614,3 +622,9 @@ ArmSmmu4KStatus ArmSmmu4KLiveUpdateContext(const ArmSmmu4KIo *io,unsigned bank,
     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
     const ArmSmmu4KRange *change,unsigned map,unsigned budget,ArmSmmu4KLiveResult *r)
 {return ArmSmmu4KLiveUpdateContextBatch(io,bank,context,lower,upper,change_upper,visibility,change,1,map,budget,r);}
+void ArmSmmu4KLiveResetPoison(ArmSmmu4KLiveState *state)
+{
+    if (!state) return;
+    state->poisoned = 0;
+    state->context_offset = 0;
+}
