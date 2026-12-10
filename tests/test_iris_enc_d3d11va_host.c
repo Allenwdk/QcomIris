@@ -633,7 +633,9 @@ static void test_encoder_mft_h264_and_hevc(void) {
 
     assert(enc->lpVtbl->ProcessMessage((IrisMft *)enc, 0, 0) == S_OK);
     assert(enc->lpVtbl->ProcessMessage((IrisMft *)enc, 1, 0) == S_OK);
+    const int closes_before_release = g_m_sess_close;
     assert(enc->lpVtbl->Release((IrisMft *)enc) == 0);
+    assert(g_m_sess_close == closes_before_release + 1);
     printf("encoder_mft: COM IMFTransform NV12 -> H.264/HEVC Annex-B, CleanPoint, flush/drain: ok\n");
 }
 

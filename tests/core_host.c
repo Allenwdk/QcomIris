@@ -167,7 +167,7 @@ int main(void)
     trace[0] = 0;
     pc_ready = true;   /* the firmware reports itself ready for power collapse */
     qcom_iris_core_autosuspend(&core);
-    assert(core.suspended && !core.powered && !irq_enabled && !strcmp(trace, "remote-off hw-off ctrl-off irq-off "));
+    assert(core.suspended && !core.powered && !irq_enabled && !strcmp(trace, "remote-off irq-off hw-off ctrl-off "));
 
     /* the next command resumes: power, remote state, boot, hardware mode, inter-frame power collapse, then the command */
     trace[0] = 0;

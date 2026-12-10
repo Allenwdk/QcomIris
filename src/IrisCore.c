@@ -45,6 +45,8 @@ static int power_on(struct qcom_iris_core *c)
 static int power_off(struct qcom_iris_core *c)
 {
     if (!c->powered) return 0;
+    /* Mask the IRQ while the register aperture is still powered. */
+    if (!qcom_iris_vpu_watchdog(c->intr_status)) c->ops->disable_irq(c->ops->context);
     qcom_iris_vpu3_power_off_hardware(&c->vpu, c->num_vpp_pipe);
     int ret = c->ops->power_off_hardware(c->ops->context);
     if (!ret) ret = c->ops->power_off_controller(c->ops->context);
@@ -53,7 +55,6 @@ static int power_off(struct qcom_iris_core *c)
         return ret;
     }
     c->powered = false;
-    if (!qcom_iris_vpu_watchdog(c->intr_status)) c->ops->disable_irq(c->ops->context);
     return 0;
 }
 
@@ -77,6 +78,14 @@ static int boot(struct qcom_iris_core *c)
     return c->ops->set_hwmode(c->ops->context);
 }
 
+static int unload_firmware(struct qcom_iris_core *c)
+{
+    if (!c->firmware_loaded) return 0;
+    int ret = c->ops->unload_firmware(c->ops->context);
+    if (!ret) c->firmware_loaded = false;
+    return ret;
+}
+
 int qcom_iris_core_init(struct qcom_iris_core *c)
 {
     if (c->state == QcomIrisCoreInit) return 0;
@@ -87,6 +96,7 @@ int qcom_iris_core_init(struct qcom_iris_core *c)
     if (ret) goto error;
     ret = c->ops->load_firmware(c->ops->context);
     if (ret) goto firmware;
+    c->firmware_loaded = true;
     ret = boot(c);
     if (ret) goto firmware;
     uint32_t n = qcom_iris_system_init(c->command, sizeof c->command, &c->header_id, &c->packet_id);
@@ -114,7 +124,7 @@ int qcom_iris_core_init(struct qcom_iris_core *c)
     }
     return c->state == QcomIrisCoreInit ? 0 : -EIO;
 firmware: {
-    int cleanup = c->ops->unload_firmware(c->ops->context);
+    int cleanup = unload_firmware(c);
     if (!cleanup) cleanup = power_off(c);
     if (cleanup) {
         c->state = QcomIrisCoreError;
@@ -131,7 +141,7 @@ int qcom_iris_core_deinit(struct qcom_iris_core *c)
     if (c->state == QcomIrisCoreDeinit) return 0;
     int ret = c->suspended ? qcom_iris_core_get(c) : (c->usage++, 0);
     if (!ret) {
-        ret = c->ops->unload_firmware(c->ops->context);
+        ret = unload_firmware(c);
         if (!ret) ret = power_off(c);
         if (c->usage) c->usage--;
     }
