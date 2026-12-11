@@ -15,6 +15,7 @@
 #include "winsheng_klog.h"
 #include "win_iris_ioctl.h"
 #include "uke_arb_bridge.h"
+#include "adreno740_dmabuf.h"
 #include "iris_out_fifo.h"
 
 #include "QcomIrisCore.h"
@@ -61,6 +62,7 @@ DLLIMPORT PVOID     NTAPI MmMapLockedPagesSpecifyCache(PIRIS_MDL MemoryDescripto
 DLLIMPORT VOID      NTAPI MmUnmapLockedPages(PVOID BaseAddress, PIRIS_MDL MemoryDescriptorList);
 DLLIMPORT VOID      NTAPI MmFreePagesFromMdl(PIRIS_MDL MemoryDescriptorList);
 DLLIMPORT VOID      NTAPI IoFreeMdl(PIRIS_MDL Mdl);
+DLLIMPORT PVOID     NTAPI IoGetCurrentProcess(VOID);
 
 #define PASSIVE_LEVEL 0U
 #define IRP_MJ_CLEANUP 0x12U
@@ -223,6 +225,30 @@ static uint64_t now_ms_host(void) {
     return ((uint64_t)ctr.QuadPart * 1000ULL) / (uint64_t)freq.QuadPart;
 }
 
+/* Detect standalone VP9 invisible (show_frame == 0) alt-ref frames (excluding superframes).
+ * VP9 alt-ref frames decode into Iris internal DPB without producing a display FBD; returning
+ * immediately after queueing them prevents an 80 ms stall on every alt-ref (3-6x/sec at 4K60). */
+static BOOLEAN iris_vp9_is_invisible_frame(const uint8_t *b, uint32_t len) {
+    if (!b || len < 1U) return FALSE;
+    /* Check VP9 superframe footer: if present, the superframe ends with a visible frame */
+    if (len >= 2U && (b[len - 1U] & 0xE0U) == 0xC0U) {
+        uint32_t marker = b[len - 1U];
+        uint32_t bytes_per_sz = ((marker >> 3) & 3U) + 1U;
+        uint32_t n_frames = (marker & 7U) + 1U;
+        uint32_t idx_sz = 2U + n_frames * bytes_per_sz;
+        if (idx_sz <= len && b[len - idx_sz] == marker) {
+            return FALSE;
+        }
+    }
+    uint32_t b0 = b[0];
+    if ((b0 >> 6) != 2U) return FALSE; /* frame_marker must be 0b10 */
+    uint32_t profile = ((b0 >> 5) & 1U) | (((b0 >> 4) & 1U) << 1);
+    uint32_t show_existing = (profile == 3U) ? ((b0 >> 2) & 1U) : ((b0 >> 3) & 1U);
+    if (show_existing != 0U) return FALSE; /* show_existing_frame emits a visible frame */
+    uint32_t show_frame = (profile == 3U) ? (b0 & 1U) : ((b0 >> 1) & 1U);
+    return (show_frame == 0U) ? TRUE : FALSE;
+}
+
 /* ---- SMMU Table Pages & DMA Buffer Tracking ---- */
 typedef struct _IRIS_TABLE_PAGE {
     uint64_t phys;
@@ -237,6 +263,9 @@ typedef struct _IRIS_DMA_BUF {
     uint32_t  bytes;
     ULONG     cache_type;
     BOOLEAN   mapped;
+    BOOLEAN   external_gpu; /* TRUE when backed by pinned Adreno740 GEM BO (zero-copy dma-buf) */
+    uint32_t  gem_handle;
+    PVOID     gem_cookie;
 } IRIS_DMA_BUF;
 
 typedef struct _IRIS_USER_SESSION {
@@ -247,6 +276,7 @@ typedef struct _IRIS_USER_SESSION {
     BOOLEAN                   enc_started;
     BOOLEAN                   decode_order;
     PVOID                     owner_ctx;
+    BOOLEAN                   external_out_bufs;
     struct qcom_iris_session  sess;
     KEVENT                    ev_resp;
     KEVENT                    ev_frame;
@@ -270,8 +300,10 @@ typedef struct _IRIS_USER_SESSION {
     BOOLEAN                   in_buf_busy[MAX_INPUT_BUFS];
     IRIS_DMA_BUF              out_bufs[MAX_OUTPUT_BUFS];
     BOOLEAN                   out_buf_in_hw[MAX_OUTPUT_BUFS];
+    BOOLEAN                   out_buf_held_by_gpu[MAX_OUTPUT_BUFS];
     uint32_t                  out_buf_count;
     uint32_t                  out_buf_size;
+    uint32_t                  zero_out_seq;
 } IRIS_USER_SESSION;
 
 typedef struct _IRIS_EXT {
@@ -357,6 +389,7 @@ typedef struct _IRIS_EXT {
     BOOLEAN            init_signalled;
 
     IRIS_USER_SESSION *sessions[MAX_SESSIONS];
+    PCALLBACK_OBJECT   dmabuf_cb;
 } IRIS_EXT;
 
 static WINSHENG_KLOG g_IrisLog;
@@ -667,20 +700,124 @@ static int iris_dma_alloc(IRIS_EXT *e, uint32_t bytes, uint32_t align, IRIS_DMA_
     return 0;
 }
 
+static BOOLEAN iris_dmabuf_ensure_cb(IRIS_EXT *e) {
+    if (e->dmabuf_cb != NULL) return TRUE;
+    UNICODE_STRING cb_name;
+    OBJECT_ATTRIBUTES oa;
+    RtlInitUnicodeString(&cb_name, A740_DMABUF_CALLBACK_NAME);
+    InitializeObjectAttributes(&oa, &cb_name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+    NTSTATUS st = ExCreateCallback(&e->dmabuf_cb, &oa, TRUE, TRUE);
+    return (NT_SUCCESS(st) && e->dmabuf_cb != NULL) ? TRUE : FALSE;
+}
+
+static void iris_dmabuf_unpin(IRIS_EXT *e, uint32_t gem_handle, PVOID cookie) {
+    if (!e || !e->dmabuf_cb || gem_handle == 0U) return;
+    A740_DMABUF_REQ req;
+    memset(&req, 0, sizeof(req));
+    req.Magic     = A740_DMABUF_MAGIC;
+    req.Version   = A740_DMABUF_VERSION;
+    req.Op        = A740_DMABUF_OP_UNPIN;
+    req.GemHandle = gem_handle;
+    req.Cookie    = cookie;
+    req.OutStatus = -1;
+    ExNotifyCallback(e->dmabuf_cb, &req, NULL);
+}
+
+static int iris_dma_import_gpu_bo(IRIS_EXT *e, uint32_t gem_handle, uint32_t min_bytes,
+                                  PVOID owner_proc, IRIS_DMA_BUF *out) {
+    memset(out, 0, sizeof(*out));
+    uint32_t sz = (min_bytes + 4095U) & ~4095U;
+    if (gem_handle == 0U || sz == 0U) return -22;
+    if (!iris_dmabuf_ensure_cb(e)) return -19;
+
+    A740_DMABUF_REQ req;
+    memset(&req, 0, sizeof(req));
+    req.Magic        = A740_DMABUF_MAGIC;
+    req.Version      = A740_DMABUF_VERSION;
+    req.Op           = A740_DMABUF_OP_PIN;
+    req.GemHandle    = gem_handle;
+    req.OwnerProcess = owner_proc;
+    req.OutStatus    = -1;
+    ExNotifyCallback(e->dmabuf_cb, &req, NULL);
+    if (req.OutStatus != 0 || !req.OutMdl || req.OutSize < (unsigned long long)sz) {
+        if (req.OutStatus == 0 && req.Cookie) {
+            iris_dmabuf_unpin(e, gem_handle, req.Cookie);
+        }
+        return (req.OutStatus == 0) ? -22 : -13;
+    }
+
+    PIRIS_MDL mdl = (PIRIS_MDL)req.OutMdl;
+    if (mdl->ByteCount < sz || (mdl->ByteOffset & 4095U) != 0U) {
+        iris_dmabuf_unpin(e, gem_handle, req.Cookie);
+        return -22;
+    }
+
+    uint32_t num_pages = sz >> 12;
+    struct qcom_iris_segment *segs = (struct qcom_iris_segment *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, (SIZE_T)num_pages * sizeof(struct qcom_iris_segment), IRIS_POOL_TAG);
+    if (!segs) {
+        iris_dmabuf_unpin(e, gem_handle, req.Cookie);
+        return -12;
+    }
+
+    const PIRIS_PFN_NUMBER pfns = (const PIRIS_PFN_NUMBER)(mdl + 1);
+    size_t seg_cnt = 0U;
+    for (uint32_t i = 0; i < num_pages; i++) {
+        uint64_t pa = ((uint64_t)pfns[i]) << 12;
+        if (!pa || pa + 4096ULL > e->phys_limit) {
+            ExFreePoolWithTag(segs, IRIS_POOL_TAG);
+            iris_dmabuf_unpin(e, gem_handle, req.Cookie);
+            return -14;
+        }
+        if (seg_cnt > 0U && segs[seg_cnt - 1U].physical + segs[seg_cnt - 1U].bytes == pa) {
+            segs[seg_cnt - 1U].bytes += 4096ULL;
+        } else {
+            segs[seg_cnt].physical = pa;
+            segs[seg_cnt].bytes    = 4096ULL;
+            seg_cnt++;
+        }
+    }
+
+    /* Match Adreno 740 SMMU cacheability: MSM_BO_WC -> NC OSH (MAIR0=0x44, zero cache flush!);
+     * MSM_BO_CACHED -> WBWA ISH (MAIR1=0xFF). */
+    BOOLEAN is_wc = ((req.OutFlags & A740_DMABUF_FLAG_WC) != 0U) ? TRUE : FALSE;
+    uint32_t iova = 0;
+    int rc = qcom_iris_mmu_map_attr(&e->mmu, segs, seg_cnt, 4096U,
+                                    is_wc ? 0U : 1U, is_wc ? 2U : 3U, &iova);
+    ExFreePoolWithTag(segs, IRIS_POOL_TAG);
+    if (rc != 0) {
+        iris_dmabuf_unpin(e, gem_handle, req.Cookie);
+        return rc;
+    }
+
+    out->va           = NULL;
+    out->mdl          = NULL;
+    out->phys         = 0ULL;
+    out->iova         = iova;
+    out->bytes        = sz;
+    out->mapped       = TRUE;
+    out->external_gpu = TRUE;
+    out->gem_handle   = gem_handle;
+    out->gem_cookie   = req.Cookie;
+    return 0;
+}
+
 static void iris_dma_free(IRIS_EXT *e, IRIS_DMA_BUF *b) {
-    if (!b || !b->va) return;
+    if (!b || (!b->va && !b->external_gpu)) return;
     if (b->mapped) {
         if (qcom_iris_mmu_unmap(&e->mmu, b->iova, b->bytes) != 0) {
-            /* Keep buffer alive if unmap failed so VPU cannot fault on freed RAM */
+            /* Keep buffer pinned if unmap failed so VPU cannot fault on freed RAM */
             memset(b, 0, sizeof(*b));
             return;
         }
     }
-    if (b->mdl) {
+    if (b->external_gpu) {
+        iris_dmabuf_unpin(e, b->gem_handle, b->gem_cookie);
+    } else if (b->mdl) {
         MmUnmapLockedPages(b->va, b->mdl);
         MmFreePagesFromMdl(b->mdl);
         IoFreeMdl(b->mdl);
-    } else {
+    } else if (b->va) {
         MmFreeContiguousMemorySpecifyCache(b->va, b->bytes, b->cache_type);
     }
     memset(b, 0, sizeof(*b));
@@ -1325,7 +1462,7 @@ static void sess_out_done_cb(void *ctx, struct qcom_iris_session *s, const struc
             if (us_fifo_push(us, f)) {
                 if (s->encoder) us->frames_encoded++;
                 else us->frames_decoded++;
-            } else if (f->index < us->out_buf_count && us->out_bufs[f->index].va &&
+            } else if (f->index < us->out_buf_count && us->out_bufs[f->index].mapped &&
                        !us->drc_pending && s->state == QcomIrisStreaming) {
                 /* FIFO full safety: immediately return buffer to VPU so it never leaks */
                 if (!s->encoder) invalidate_to_poc(us->out_bufs[f->index].va, us->out_bufs[f->index].bytes);
@@ -1333,9 +1470,12 @@ static void sess_out_done_cb(void *ctx, struct qcom_iris_session *s, const struc
                     us->out_buf_in_hw[f->index] = TRUE;
             }
         } else {
-            /* 0-byte buffer (EOS / PSC_LAST / error): re-queue only if streaming normally */
+            /* 0-byte buffer (invisible alt-ref / EOS / PSC_LAST / skip): re-queue only if streaming normally */
+            if (!(f->hfi_flags & (HFI_BUF_FW_FLAG_PSC_LAST | HFI_BUF_FW_FLAG_LAST))) {
+                us->zero_out_seq++;
+            }
             if (!us->drc_pending && !(f->hfi_flags & (HFI_BUF_FW_FLAG_PSC_LAST | HFI_BUF_FW_FLAG_LAST)) &&
-                f->index < us->out_buf_count && us->out_bufs[f->index].va &&
+                f->index < us->out_buf_count && us->out_bufs[f->index].mapped &&
                 s->state == QcomIrisStreaming) {
                 if (!s->encoder) invalidate_to_poc(us->out_bufs[f->index].va, us->out_bufs[f->index].bytes);
                 if (qcom_iris_session_queue_output(s, f->index, us->out_bufs[f->index].iova, us->out_bufs[f->index].bytes) == 0)
@@ -1665,6 +1805,7 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
             break;
         }
 
+        BOOLEAN flush_open_log = FALSE;
         iris_lock(e);
         int rc = iris_ensure_core_ready(e);
         uint32_t slot = MAX_SESSIONS;
@@ -1698,25 +1839,36 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                     rc = qcom_iris_session_set_cap(&us->sess, QcomIrisCapOutputOrder, 1);
                     if (rc == 0) us->decode_order = TRUE;
                 }
+                if (req.flags & WIN_IRIS_OPEN_FLAG_EXTERNAL_OUT_BUFS) {
+                    us->external_out_bufs = TRUE;
+                }
+                uint32_t init_in_sz = ((uint64_t)req.coded_width * (uint64_t)req.coded_height <= 640ULL * 640ULL)
+                                    ? (256U * 1024U) : (1024U * 1024U);
                 if (rc == 0) rc = qcom_iris_decoder_start_input(&us->sess);
-                if (rc == 0) rc = iris_dma_alloc(e, 1024U * 1024U, 4096U, &us->in_bufs[0]);
+                if (rc == 0) rc = iris_dma_alloc(e, init_in_sz, 4096U, &us->in_bufs[0]);
                 if (rc != 0) {
                     iris_destroy_session(e, slot);
                 } else {
+                    static uint32_t s_open_log_cnt = 0U;
                     resp->session_handle = slot + 1U;
                     resp->output_width   = us->sess.dst_stride;
                     resp->output_height  = us->sess.dst_height;
-                    klog_str(&g_IrisLog, "IRIS_OPEN: slot="); klog_u32(&g_IrisLog, slot + 1U);
-                    klog_str(&g_IrisLog, " codec="); klog_u32(&g_IrisLog, req.codec);
-                    klog_str(&g_IrisLog, " "); klog_u32(&g_IrisLog, req.coded_width);
-                    klog_str(&g_IrisLog, "x"); klog_u32(&g_IrisLog, req.coded_height);
-                    klog_str(&g_IrisLog, " dec_order="); klog_u32(&g_IrisLog, us->decode_order ? 1U : 0U);
-                    klog_nl(&g_IrisLog); klog_flush(&g_IrisLog, g_IrisLogPath);
+                    if (__atomic_add_fetch(&s_open_log_cnt, 1U, __ATOMIC_RELAXED) <= 16U) {
+                        klog_str(&g_IrisLog, "IRIS_OPEN: slot="); klog_u32(&g_IrisLog, slot + 1U);
+                        klog_str(&g_IrisLog, " codec="); klog_u32(&g_IrisLog, req.codec);
+                        klog_str(&g_IrisLog, " "); klog_u32(&g_IrisLog, req.coded_width);
+                        klog_str(&g_IrisLog, "x"); klog_u32(&g_IrisLog, req.coded_height);
+                        klog_str(&g_IrisLog, " dec_order="); klog_u32(&g_IrisLog, us->decode_order ? 1U : 0U);
+                        klog_str(&g_IrisLog, " zc="); klog_u32(&g_IrisLog, us->external_out_bufs ? 1U : 0U);
+                        klog_nl(&g_IrisLog);
+                        flush_open_log = TRUE;
+                    }
                 }
             }
         }
         resp->status = rc;
         iris_unlock(e);
+        if (flush_open_log) klog_flush(&g_IrisLog, g_IrisLogPath);
         info = sizeof(WIN_IRIS_OPEN_RESP);
         break;
     }
@@ -1726,9 +1878,8 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
         }
         WIN_IRIS_DECODE_REQ req = *(const WIN_IRIS_DECODE_REQ *)buf;
         if (in_len < sizeof(req) || req.in_bytes > in_len - sizeof(req)) { st = STATUS_INVALID_PARAMETER; break; }
-
-        WIN_IRIS_DECODE_RESP *resp = (WIN_IRIS_DECODE_RESP *)buf;
         ULONG max_pix = out_len - (ULONG)sizeof(WIN_IRIS_DECODE_RESP);
+        WIN_IRIS_DECODE_RESP *resp = (WIN_IRIS_DECODE_RESP *)buf;
 
         iris_lock(e);
         if (req.session_handle == 0U || req.session_handle > MAX_SESSIONS ||
@@ -1751,7 +1902,7 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
             rc = iris_apply_output_reconfig(e, us);
         }
 
-        /* Queue input bitstream into a free slot of the 4-buffer input pool */
+        /* Queue input bitstream directly from SystemBuffer into a free slot (ZERO ExAllocatePool2!) */
         if (rc == 0 && req.in_bytes > 0U && !us->failed_flag && !us->closing) {
             uint32_t in_idx = MAX_INPUT_BUFS;
             uint64_t slot_deadline = now_ms_host() + 1500ULL;
@@ -1792,6 +1943,8 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                 }
             }
         }
+        /* Input bitstream is now safely copied into DMA buffer; safe to initialize output header */
+        memset(resp, 0, sizeof(*resp));
         if (rc == 0 && (req.flags & IRIS_DECODE_FLAG_DRAIN)) {
             us->draining = TRUE;
             us->drain_last_seen = FALSE;
@@ -1804,10 +1957,15 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
          * - 40 ms bounded wait in steady-state streaming (avoids 1500 ms stall on B-frames/headers)
          * - Up to 1500 ms for explicit single-shot drain or initial/DRC startup
          */
+        BOOLEAN vp9_invis = (us->out_started && !us->drc_pending && !us->draining &&
+                             us->sess.codec == QcomIrisCodecVp9 && queued_in && req.in_bytes > 0U &&
+                             iris_vp9_is_invisible_frame((const uint8_t *)buf + sizeof(WIN_IRIS_DECODE_REQ), req.in_bytes));
+        uint32_t start_zero_seq = us->zero_out_seq;
         uint64_t start_ms = now_ms_host();
         uint64_t wait_ms = us->decode_order ? 80ULL : 40ULL;
         if (us_fifo_count(us) > 0U)                                        wait_ms = 0ULL;
-        else if ((req.flags & IRIS_DECODE_FLAG_NONBLOCK) && req.in_bytes == 0U) wait_ms = 0ULL;
+        else if (req.flags & IRIS_DECODE_FLAG_NONBLOCK)                    wait_ms = 0ULL;
+        else if (vp9_invis)                                                wait_ms = 0ULL;
         else if (req.flags & IRIS_DECODE_FLAG_DRAIN)                       wait_ms = 1500ULL;
         else if (us->draining)                                             wait_ms = 250ULL;
         else if (us->drc_pending)                                          wait_ms = 1000ULL;
@@ -1833,6 +1991,9 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                 continue;
             }
             if (us->draining && (us->drain_last_seen || (us->sess.sub_state & QcomIrisSubDrainLast))) {
+                break;
+            }
+            if (us->out_started && !us->drc_pending && !us->draining && us->zero_out_seq != start_zero_seq) {
                 break;
             }
             uint64_t now = now_ms_host();
@@ -1931,6 +2092,312 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
         iris_unlock(e);
         break;
     }
+    case IOCTL_IRIS_ATTACH_GPU_BUFS: {
+        if (!buf || in_len < sizeof(WIN_IRIS_ATTACH_BUFS_REQ) || out_len < sizeof(WIN_IRIS_ATTACH_BUFS_RESP)) {
+            st = STATUS_BUFFER_TOO_SMALL; break;
+        }
+        WIN_IRIS_ATTACH_BUFS_REQ req = *(const WIN_IRIS_ATTACH_BUFS_REQ *)buf;
+        WIN_IRIS_ATTACH_BUFS_RESP *resp = (WIN_IRIS_ATTACH_BUFS_RESP *)buf;
+        memset(resp, 0, sizeof(*resp));
+        PVOID caller_proc = IoGetCurrentProcess();
+
+        iris_lock(e);
+        if (req.session_handle == 0U || req.session_handle > MAX_SESSIONS || !e->sessions[req.session_handle - 1U]) {
+            resp->status = -22;
+            iris_unlock(e);
+            info = sizeof(WIN_IRIS_ATTACH_BUFS_RESP);
+            break;
+        }
+        IRIS_USER_SESSION *us = e->sessions[req.session_handle - 1U];
+        if (!us->external_out_bufs || req.buf_count < 2U || req.buf_count > IRIS_ZC_MAX_BUFS || req.buf_count > MAX_OUTPUT_BUFS) {
+            resp->status = -22;
+            iris_unlock(e);
+            info = sizeof(WIN_IRIS_ATTACH_BUFS_RESP);
+            break;
+        }
+
+        int rc = 0;
+        /* Stop & unpin any previous output ring (mid-stream DRC) */
+        if (us->out_started) {
+            rc = qcom_iris_session_stop(&us->sess, false);
+            for (uint32_t i = 0; i < MAX_OUTPUT_BUFS; i++) {
+                iris_dma_free(e, &us->out_bufs[i]);
+                us->out_buf_in_hw[i]       = FALSE;
+                us->out_buf_held_by_gpu[i] = FALSE;
+            }
+            us->out_buf_count = 0U;
+            us->out_buf_size  = 0U;
+            us->out_started   = FALSE;
+            struct qcom_iris_frame dropped;
+            while (us_fifo_pop(us, &dropped)) {}
+        }
+
+        if (rc == 0) {
+            if (us->sc_received || us->drc_pending) {
+                us->sc_info       = us->pending_sc_info;
+                us->sc_received   = FALSE;
+                us->drc_pending   = FALSE;
+                us->drc_last_seen = FALSE;
+            }
+            uint32_t osz = us->sc_info.output_size;
+            if (osz < 4096U) osz = 4096U;
+            osz = (osz + 4095U) & ~4095U;
+
+            for (uint32_t i = 0; rc == 0 && i < req.buf_count; i++) {
+                uint32_t bsz = req.buf_sizes[i];
+                if (bsz < osz) { rc = -22; break; }
+                rc = iris_dma_import_gpu_bo(e, req.gem_handles[i], osz, caller_proc, &us->out_bufs[i]);
+            }
+            if (rc == 0) {
+                rc = qcom_iris_decoder_start_output(&us->sess, us->sc_info.output_width, us->sc_info.output_height);
+            }
+            for (uint32_t i = 0; rc == 0 && i < req.buf_count; i++) {
+                rc = qcom_iris_session_queue_output(&us->sess, i, us->out_bufs[i].iova, us->out_bufs[i].bytes);
+                if (rc == 0) {
+                    us->out_buf_in_hw[i]       = TRUE;
+                    us->out_buf_held_by_gpu[i] = FALSE;
+                }
+            }
+            if (rc != 0) {
+                for (uint32_t i = 0; i < req.buf_count; i++) {
+                    iris_dma_free(e, &us->out_bufs[i]);
+                    us->out_buf_in_hw[i]       = FALSE;
+                    us->out_buf_held_by_gpu[i] = FALSE;
+                }
+                us->out_buf_count = 0U;
+                us->out_buf_size  = 0U;
+                us->out_started   = FALSE;
+            } else {
+                us->out_buf_count = req.buf_count;
+                us->out_buf_size  = osz;
+                us->out_started   = TRUE;
+                resp->attached_count = req.buf_count;
+                resp->output_stride  = iris_info_byte_stride(&us->sc_info, &us->sess);
+                resp->output_height  = us->sc_info.output_height ? us->sc_info.output_height : us->sess.dst_height;
+            }
+        }
+        BOOLEAN flush_zc_log = FALSE;
+        {
+            static uint32_t s_zc_log_cnt = 0U;
+            if (rc != 0 || __atomic_add_fetch(&s_zc_log_cnt, 1U, __ATOMIC_RELAXED) <= 8U) {
+                klog_str(&g_IrisLog, "IRIS_ZC_ATTACH: slot="); klog_u32(&g_IrisLog, req.session_handle);
+                klog_str(&g_IrisLog, " n="); klog_u32(&g_IrisLog, req.buf_count);
+                klog_str(&g_IrisLog, " sz="); klog_u32(&g_IrisLog, us->out_buf_size);
+                klog_str(&g_IrisLog, " rc="); klog_hex32(&g_IrisLog, (uint32_t)rc);
+                klog_nl(&g_IrisLog);
+                flush_zc_log = TRUE;
+            }
+        }
+        resp->status = rc;
+        iris_unlock(e);
+        if (flush_zc_log) klog_flush(&g_IrisLog, g_IrisLogPath);
+        info = sizeof(WIN_IRIS_ATTACH_BUFS_RESP);
+        break;
+    }
+    case IOCTL_IRIS_DECODE_ZC: {
+        if (!buf || in_len < sizeof(WIN_IRIS_DECODE_ZC_REQ) || out_len < sizeof(WIN_IRIS_DECODE_ZC_RESP)) {
+            st = STATUS_BUFFER_TOO_SMALL; break;
+        }
+        WIN_IRIS_DECODE_ZC_REQ req = *(const WIN_IRIS_DECODE_ZC_REQ *)buf;
+        if (in_len < sizeof(WIN_IRIS_DECODE_ZC_REQ) + req.in_bytes) { st = STATUS_INVALID_PARAMETER; break; }
+        WIN_IRIS_DECODE_ZC_RESP *resp = (WIN_IRIS_DECODE_ZC_RESP *)buf;
+
+        iris_lock(e);
+        if (req.session_handle == 0U || req.session_handle > MAX_SESSIONS || !e->sessions[req.session_handle - 1U]) {
+            memset(resp, 0, sizeof(*resp));
+            resp->status = -22;
+            iris_unlock(e);
+            info = sizeof(WIN_IRIS_DECODE_ZC_RESP);
+            break;
+        }
+        IRIS_USER_SESSION *us = e->sessions[req.session_handle - 1U];
+        if (!us->external_out_bufs) {
+            memset(resp, 0, sizeof(*resp));
+            resp->status = -22;
+            iris_unlock(e);
+            info = sizeof(WIN_IRIS_DECODE_ZC_RESP);
+            break;
+        }
+
+        /* 1. Re-queue any GPU-finished output buffers piggybacked in release_buf_mask */
+        if (req.release_buf_mask != 0U) {
+            for (uint32_t k = 0; k < us->out_buf_count && k < IRIS_ZC_MAX_BUFS; k++) {
+                if ((req.release_buf_mask & (1U << k)) != 0U && us->out_buf_held_by_gpu[k]) {
+                    us->out_buf_held_by_gpu[k] = FALSE;
+                    if (!us->drc_pending && us->out_started && !us->out_buf_in_hw[k] &&
+                        us->out_bufs[k].mapped && us->sess.state == QcomIrisStreaming) {
+                        if (qcom_iris_session_queue_output(&us->sess, k, us->out_bufs[k].iova, us->out_bufs[k].bytes) == 0) {
+                            us->out_buf_in_hw[k] = TRUE;
+                        }
+                    }
+                }
+            }
+        }
+
+        int rc = 0;
+        BOOLEAN queued_in = FALSE;
+        uint32_t queued_idx = 0U;
+
+        /* 2. Queue compressed bitstream directly from SystemBuffer into input DMA slot */
+        if (req.in_bytes > 0U && !us->failed_flag) {
+            uint32_t in_idx = MAX_INPUT_BUFS;
+            uint64_t slot_deadline = now_ms_host() + 1500ULL;
+            while (!us->failed_flag) {
+                for (uint32_t k = 0; k < MAX_INPUT_BUFS; k++) {
+                    if (!us->in_buf_busy[k]) { in_idx = k; break; }
+                }
+                if (in_idx < MAX_INPUT_BUFS) break;
+                uint64_t now = now_ms_host();
+                if (now >= slot_deadline) { rc = -11; break; }
+                uint64_t rem = slot_deadline - now;
+                iris_unlock(e);
+                LARGE_INTEGER to; to.QuadPart = -(LONGLONG)rem * 10000LL;
+                (void)KeWaitForSingleObject(&us->ev_frame, Executive, KernelMode, FALSE, &to);
+                iris_lock(e);
+            }
+            if (rc == 0 && in_idx < MAX_INPUT_BUFS && !us->failed_flag) {
+                uint32_t want_sz = req.in_bytes;
+                if (want_sz < 262144U) want_sz = 262144U;
+                if (us->in_bufs[in_idx].bytes < req.in_bytes) {
+                    iris_dma_free(e, &us->in_bufs[in_idx]);
+                    rc = iris_dma_alloc(e, want_sz, 4096U, &us->in_bufs[in_idx]);
+                }
+                if (rc == 0) {
+                    memcpy(us->in_bufs[in_idx].va, (const uint8_t *)buf + sizeof(WIN_IRIS_DECODE_ZC_REQ), req.in_bytes);
+                    clean_to_poc(us->in_bufs[in_idx].va, (req.in_bytes + 4095U) & ~4095U);
+                    us->in_buf_busy[in_idx] = TRUE;
+                    rc = qcom_iris_session_queue_input(&us->sess, in_idx,
+                                                       us->in_bufs[in_idx].iova, us->in_bufs[in_idx].bytes,
+                                                       0U, req.in_bytes, req.timestamp_us, 0U);
+                    if (rc != 0) {
+                        us->in_buf_busy[in_idx] = FALSE;
+                    } else {
+                        queued_in = TRUE;
+                        queued_idx = in_idx;
+                    }
+                }
+            }
+        }
+        BOOLEAN vp9_invis = (us->out_started && !us->drc_pending && !us->draining &&
+                             us->sess.codec == QcomIrisCodecVp9 && queued_in && req.in_bytes > 0U &&
+                             iris_vp9_is_invisible_frame((const uint8_t *)buf + sizeof(WIN_IRIS_DECODE_ZC_REQ), req.in_bytes));
+        uint32_t start_zero_seq = us->zero_out_seq;
+        memset(resp, 0, sizeof(*resp));
+
+        if (rc == 0 && (req.flags & IRIS_DECODE_FLAG_DRAIN)) {
+            us->draining = TRUE;
+            us->drain_last_seen = FALSE;
+            (void)qcom_iris_decoder_drain(&us->sess);
+        }
+
+        /* 3. Bounded interrupt-driven wait (ZERO polling; exits immediately on NEED_BUFS,
+         *    VP9 invisible alt-ref frames, and 0-byte FBD skips!) */
+        uint64_t start_ms = now_ms_host();
+        uint64_t wait_ms = us->decode_order ? 80ULL : 40ULL;
+        if (us_fifo_count(us) > 0U)                                            wait_ms = 0ULL;
+        else if (req.flags & IRIS_DECODE_FLAG_NONBLOCK)                        wait_ms = 0ULL;
+        else if (vp9_invis)                                                    wait_ms = 0ULL;
+        else if (req.flags & IRIS_DECODE_FLAG_DRAIN)                           wait_ms = 1500ULL;
+        else if (us->draining)                                                 wait_ms = 250ULL;
+        else if (us->drc_pending)                                              wait_ms = 1000ULL;
+        else if (!us->out_started)                                             wait_ms = 400ULL;
+        else if (req.in_bytes == 0U)                                           wait_ms = 80ULL;
+        uint64_t deadline = start_ms + wait_ms;
+        BOOLEAN need_bufs = FALSE;
+
+        while (rc == 0 && us_fifo_count(us) == 0U && !us->failed_flag) {
+            if (!us->out_started && us->sc_received) {
+                need_bufs = TRUE;
+                break;
+            }
+            if (us->drc_pending && (us->drc_last_seen || (us->sess.sub_state & QcomIrisSubDrcLast))) {
+                need_bufs = TRUE;
+                break;
+            }
+            if (us->draining && (us->drain_last_seen || (us->sess.sub_state & QcomIrisSubDrainLast))) {
+                break;
+            }
+            if (us->out_started && !us->drc_pending && !us->draining && us->zero_out_seq != start_zero_seq) {
+                break;
+            }
+            uint64_t now = now_ms_host();
+            if (!us->out_started && !us->sc_received && queued_in && !us->in_buf_busy[queued_idx] &&
+                now >= start_ms + 40ULL) {
+                break;
+            }
+            if (now >= deadline) break;
+            uint64_t rem = deadline - now;
+            iris_unlock(e);
+            LARGE_INTEGER to; to.QuadPart = -(LONGLONG)rem * 10000LL;
+            (void)KeWaitForSingleObject(&us->ev_frame, Executive, KernelMode, FALSE, &to);
+            iris_lock(e);
+        }
+
+        uint32_t hw_queued = 0U;
+        for (uint32_t k = 0; k < us->out_buf_count; k++) {
+            if (us->out_buf_in_hw[k]) hw_queued++;
+        }
+
+        struct qcom_iris_frame out_f;
+        BOOLEAN have_out = (!us->failed_flag && rc == 0 && !need_bufs) ? us_fifo_pop(us, &out_f) : FALSE;
+
+        if (us->failed_flag) {
+            resp->status = -(int32_t)(us->fail_hfi_err ? us->fail_hfi_err : 5U);
+        } else if (rc != 0) {
+            resp->status = rc;
+        } else if (need_bufs) {
+            const struct qcom_iris_stream_info *si = &us->pending_sc_info;
+            uint32_t cnt = si->output_min_count;
+            if (cnt < 2U) cnt = 2U;
+            if (cnt > IRIS_ZC_MAX_BUFS) cnt = IRIS_ZC_MAX_BUFS;
+            uint32_t osz = si->output_size;
+            if (osz < 4096U) osz = 4096U;
+            osz = (osz + 4095U) & ~4095U;
+            resp->status          = IRIS_DECODE_STATUS_NEED_BUFS;
+            resp->out_width       = iris_info_byte_stride(si, &us->sess);
+            resp->out_height      = si->output_height ? si->output_height : us->sess.dst_height;
+            resp->crop_width      = si->crop_width ? si->crop_width : si->coded_width;
+            resp->crop_height     = si->crop_height ? si->crop_height : si->coded_height;
+            resp->bit_depth       = ((si->bit_depth & 0xFFFFU) == 10U) ? 10U : 8U;
+            resp->min_buf_count   = cnt;
+            resp->req_buf_size    = osz;
+            resp->hw_queued_count = hw_queued;
+            resp->frames_decoded  = us->frames_decoded;
+        } else if (have_out) {
+            uint32_t idx = out_f.index;
+            if (idx < us->out_buf_count && us->out_bufs[idx].mapped) {
+                /* Hold buffer for GPU copy; ZERO CPU memcpy, ZERO cache flush! */
+                us->out_buf_held_by_gpu[idx] = TRUE;
+                resp->status          = IRIS_DECODE_STATUS_OK;
+                resp->buf_index       = idx;
+                resp->out_width       = iris_info_byte_stride(&us->sc_info, &us->sess);
+                resp->out_height      = us->sc_info.output_height ? us->sc_info.output_height : us->sess.dst_height;
+                resp->crop_width      = us->sc_info.crop_width ? us->sc_info.crop_width : us->sc_info.coded_width;
+                resp->crop_height     = us->sc_info.crop_height ? us->sc_info.crop_height : us->sc_info.coded_height;
+                resp->bit_depth       = ((us->sc_info.bit_depth & 0xFFFFU) == 10U) ? 10U : 8U;
+                resp->picture_type    = out_f.picture_type;
+                resp->timestamp_us    = out_f.timestamp;
+                resp->hw_queued_count = hw_queued;
+                resp->frames_decoded  = us->frames_decoded;
+            } else {
+                resp->status          = IRIS_DECODE_STATUS_NEED_MORE_INPUT;
+                resp->hw_queued_count = hw_queued;
+            }
+        } else {
+            if (us->draining && (us->drain_last_seen || (us->sess.sub_state & QcomIrisSubDrainLast))) {
+                us->draining = FALSE;
+                us->drain_last_seen = FALSE;
+            }
+            resp->status          = IRIS_DECODE_STATUS_NEED_MORE_INPUT;
+            resp->out_width       = iris_info_byte_stride(&us->sc_info, &us->sess);
+            resp->out_height      = us->sc_info.output_height ? us->sc_info.output_height : us->sess.dst_height;
+            resp->hw_queued_count = hw_queued;
+            resp->frames_decoded  = us->frames_decoded;
+        }
+        iris_unlock(e);
+        info = sizeof(WIN_IRIS_DECODE_ZC_RESP);
+        break;
+    }
     case IOCTL_IRIS_FLUSH_DRAIN: {
         if (!buf || in_len < sizeof(WIN_IRIS_CLOSE_REQ)) { st = STATUS_BUFFER_TOO_SMALL; break; }
         WIN_IRIS_CLOSE_REQ req = *(const WIN_IRIS_CLOSE_REQ *)buf;
@@ -1951,7 +2418,8 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                 struct qcom_iris_frame dropped;
                 while (us_fifo_pop(us, &dropped)) {
                     uint32_t idx = dropped.index;
-                    if (idx < us->out_buf_count && us->out_bufs[idx].va && !us->out_buf_in_hw[idx] &&
+                    if (idx < us->out_buf_count && us->out_bufs[idx].mapped && !us->out_buf_in_hw[idx] &&
+                        !us->out_buf_held_by_gpu[idx] &&
                         us->sess.state == QcomIrisStreaming && !us->drc_pending) {
                         if (!us->is_encoder) invalidate_to_poc(us->out_bufs[idx].va, us->out_bufs[idx].bytes);
                         if (qcom_iris_session_queue_output(&us->sess, idx, us->out_bufs[idx].iova, us->out_bufs[idx].bytes) == 0)
@@ -2313,6 +2781,10 @@ static void iris_cleanup_hw(IRIS_EXT *e) {
         e->irq_thread = NULL;
     }
     for (uint32_t i = 0; i < MAX_SESSIONS; i++) iris_destroy_session(e, i);
+    if (e->dmabuf_cb) {
+        ObDereferenceObject(e->dmabuf_cb);
+        e->dmabuf_cb = NULL;
+    }
     if (e->core.state != QcomIrisCoreDeinit) {
         (void)qcom_iris_core_deinit(&e->core);
     }
@@ -2591,7 +3063,7 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     e->rpmh_mask = 0U;
     e->has_irq_desc = FALSE;
     klog_reset(&g_IrisLog);
-    klog_str(&g_IrisLog, "=== QcomIris v2.5.0.4-uke (SM7675 Iris v3 / vpu30_2v Hardware Video Codec) ===\r\n");
+    klog_str(&g_IrisLog, "=== QcomIris v2.6.1.0-uke (SM7675 Iris v3 / vpu30_2v Hardware Video Codec) ===\r\n");
 
     e->sess_ops.context         = e;
     e->sess_ops.send            = sess_send_cb;

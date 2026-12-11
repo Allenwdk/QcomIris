@@ -48,6 +48,9 @@ int qcom_iris_mmu_map(struct qcom_iris_mmu *, const struct qcom_iris_segment *, 
 int qcom_iris_mmu_map_nc(struct qcom_iris_mmu *, const struct qcom_iris_segment *, size_t count, uint32_t align, uint32_t *iova);
 /* Map one firmware MMIO page above the DMA allocation window. */
 int qcom_iris_mmu_map_device(struct qcom_iris_mmu *, uint32_t iova, uint64_t physical);
+/* Maps segments with explicit ARMv8 MAIR attribute (writeback: 0=NC MAIR0, 1=WBWA MAIR1; shareability: 2=OSH, 3=ISH). */
+int qcom_iris_mmu_map_attr(struct qcom_iris_mmu *, const struct qcom_iris_segment *, size_t count, uint32_t align,
+                           unsigned writeback, unsigned shareability, uint32_t *iova);
 /* Unmaps a whole range qcom_iris_mmu_map returned (its address and the total bytes mapped). */
 int qcom_iris_mmu_unmap(struct qcom_iris_mmu *, uint32_t iova, uint64_t bytes);
 /* Disables the bank (the streams are unrouted first); the table pages stay the caller's until it frees them. */
