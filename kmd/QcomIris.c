@@ -103,6 +103,38 @@ DLLIMPORT VOID         NTAPI IoQueueWorkItem(PIO_WORKITEM IoWorkItem, PIO_WORKIT
                                              ULONG QueueType, PVOID Context);
 DLLIMPORT VOID         NTAPI KeClearEvent(PKEVENT Event);
 
+/* WDM Power Policy Owner (PPO) S-IRP -> D-IRP declarations (exported by ntoskrnl.exe) */
+#define IRIS_POWER_SYSTEM_UNSPECIFIED        0U
+#define IRIS_POWER_SYSTEM_WORKING            1U
+#define IRIS_POWER_SYSTEM_SLEEPING1          2U
+#define IRIS_POWER_SYSTEM_SLEEPING2          3U
+#define IRIS_POWER_SYSTEM_SLEEPING3          4U
+#define IRIS_POWER_SYSTEM_HIBERNATE          5U
+#define IRIS_POWER_SYSTEM_SHUTDOWN           6U
+#define IRIS_STATUS_MORE_PROCESSING_REQUIRED ((NTSTATUS)0xC0000016L)
+
+typedef union _IRIS_POWER_STATE {
+    ULONG SystemState;
+    ULONG DeviceState;
+} IRIS_POWER_STATE, *PIRIS_POWER_STATE;
+_Static_assert(sizeof(IRIS_POWER_STATE) == 4U, "Windows POWER_STATE must be 4 bytes");
+
+typedef VOID (*PIRIS_REQUEST_POWER_COMPLETE)(PDEVICE_OBJECT DeviceObject,
+                                             UCHAR MinorFunction,
+                                             IRIS_POWER_STATE PowerState,
+                                             PVOID Context,
+                                             PIO_STATUS_BLOCK IoStatus);
+
+DLLIMPORT NTSTATUS         NTAPI PoRequestPowerIrp(PDEVICE_OBJECT DeviceObject,
+                                                   UCHAR MinorFunction,
+                                                   IRIS_POWER_STATE PowerState,
+                                                   PIRIS_REQUEST_POWER_COMPLETE CompletionFunction,
+                                                   PVOID Context,
+                                                   PIRP *Irp);
+DLLIMPORT IRIS_POWER_STATE NTAPI PoSetPowerState(PDEVICE_OBJECT DeviceObject,
+                                                 ULONG Type,
+                                                 IRIS_POWER_STATE State);
+
 #define IRIS_POOL_TAG               0x53495249U /* 'IRIS' */
 #define PA_APPS_SMMU                0x15000000ULL
 #define APPS_SMMU_WINDOW_BYTES      0x00100000U
@@ -3184,93 +3216,196 @@ static NTSTATUS IrisPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
     return IoCallDriver(e->lower, Irp);
 }
 
+static ULONG iris_map_system_to_device_power(ULONG sstate) {
+    if (sstate == IRIS_POWER_SYSTEM_WORKING) {
+        return PowerDeviceD0;
+    }
+    if (sstate >= IRIS_POWER_SYSTEM_SLEEPING1 && sstate <= IRIS_POWER_SYSTEM_SHUTDOWN) {
+        return PowerDeviceD3;
+    }
+    return 0U; /* PowerDeviceUnspecified: do not request D-IRP */
+}
+
 static NTSTATUS IrisLowerPowerComplete(PDEVICE_OBJECT Device, PIRP Irp, PVOID Context) {
     (void)Device;
     (void)Irp;
     KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
-    return (NTSTATUS)0xC0000016L; /* STATUS_MORE_PROCESSING_REQUIRED */
+    return IRIS_STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+/* Runs at <= DISPATCH_LEVEL when the PPO-requested D-IRP finishes; completes the held S-IRP. */
+static VOID IrisDevicePowerCompleteForSystemIrp(PDEVICE_OBJECT Device,
+                                                UCHAR MinorFunction,
+                                                IRIS_POWER_STATE PowerState,
+                                                PVOID Context,
+                                                PIO_STATUS_BLOCK IoStatus) {
+    (void)Device;
+    (void)MinorFunction;
+    (void)PowerState;
+    PIRP s_irp = (PIRP)Context;
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(s_irp);
+    PDEVICE_OBJECT fdo = sl->DeviceObject;
+    NTSTATUS st = IoStatus ? IoStatus->Status : STATUS_UNSUCCESSFUL;
+    if (NT_SUCCESS(st) && fdo) {
+        IRIS_POWER_STATE sstate;
+        sstate.SystemState = sl->Parameters.Power.State;
+        (void)PoSetPowerState(fdo, SystemPowerState, sstate);
+    }
+    s_irp->IoStatus.Status = st;
+    PoStartNextPowerIrp(s_irp);
+    IoCompleteRequest(s_irp, IO_NO_INCREMENT);
+}
+
+/* Runs at <= DISPATCH_LEVEL after lower stack completes S-IRP; issues matching D-IRP via PoRequestPowerIrp. */
+static NTSTATUS IrisSystemPowerComplete(PDEVICE_OBJECT Device, PIRP Irp, PVOID Context) {
+    IRIS_EXT *e = (IRIS_EXT *)Context;
+    (void)Device;
+    if (!NT_SUCCESS(Irp->IoStatus.Status)) {
+        PoStartNextPowerIrp(Irp);
+        return STATUS_SUCCESS; /* STATUS_CONTINUE_COMPLETION */
+    }
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    ULONG target_dstate = iris_map_system_to_device_power(sl->Parameters.Power.State);
+    if (target_dstate == 0U || !e || !e->pdo) {
+        PoStartNextPowerIrp(Irp);
+        return STATUS_SUCCESS;
+    }
+    IRIS_POWER_STATE dstate;
+    dstate.DeviceState = target_dstate;
+    NTSTATUS req_st = PoRequestPowerIrp(e->pdo,
+                                        IRP_MN_SET_POWER,
+                                        dstate,
+                                        IrisDevicePowerCompleteForSystemIrp,
+                                        Irp,
+                                        NULL);
+    if (req_st == STATUS_PENDING) {
+        return IRIS_STATUS_MORE_PROCESSING_REQUIRED;
+    }
+    /* PoRequestPowerIrp failed synchronously; completion callback will not run. */
+    Irp->IoStatus.Status = req_st;
+    PoStartNextPowerIrp(Irp);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS IrisPower(PDEVICE_OBJECT Dev, PIRP Irp) {
     IRIS_EXT *e = (IRIS_EXT *)Dev->DeviceExtension;
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
-    if (sl->MinorFunction == IRP_MN_SET_POWER && sl->Parameters.Power.Type == DevicePowerState &&
-        e->started && e->hw_ready) {
-        ULONG dstate = sl->Parameters.Power.State;
-        if (dstate >= PowerDeviceD3) {
-            /* Gate new IRQs and drain ISR/DPC before taking core_mutex to serialize with IrisIrqWorker. */
-            __atomic_store_n(&e->power_d3, 1, __ATOMIC_RELEASE);
-            if (e->vpu_va && e->cc_state.controller_on) {
-                iris_irq_mask_hw(e);
-            } else {
-                __atomic_store_n(&e->irq_enabled, 0, __ATOMIC_RELEASE);
-            }
-            KeFlushQueuedDpcs();
-            __atomic_store_n(&e->irq_pending, 0, __ATOMIC_RELEASE);
 
-            iris_lock(e);
-            e->recovery_armed = 0;
-            e->suspend_armed  = 0;
-            for (uint32_t i = 0; i < MAX_SESSIONS; i++) {
-                IRIS_USER_SESSION *us = e->sessions[i];
-                if (!us) continue;
-                qcom_iris_session_fail(&us->sess, HFI_ERROR_FATAL);
-                us->out_started     = FALSE;
-                us->enc_started     = FALSE;
-                us->drc_pending     = FALSE;
-                us->drc_last_seen   = FALSE;
-                us->draining        = FALSE;
-                us->drain_last_seen = FALSE;
-                for (uint32_t k = 0; k < MAX_INPUT_BUFS; k++) us->in_buf_busy[k] = FALSE;
-                for (uint32_t k = 0; k < MAX_OUTPUT_BUFS; k++) us->out_buf_in_hw[k] = FALSE;
+    if (sl->MinorFunction == IRP_MN_SET_POWER) {
+        if (sl->Parameters.Power.Type == SystemPowerState) {
+            ULONG target_dstate = iris_map_system_to_device_power(sl->Parameters.Power.State);
+            if (e->started && e->pdo && target_dstate != 0U) {
+                /* WDM PPO rule: forward S-IRP down first, request matching D-IRP in completion routine. */
+                IoMarkIrpPending(Irp);
+                PIO_STACK_LOCATION next = sl - 1;
+                memcpy(next, sl, offsetof(IO_STACK_LOCATION, CompletionRoutine));
+                next->CompletionRoutine = (PVOID)IrisSystemPowerComplete;
+                next->Context = e;
+                next->Control = 0xE0U; /* SL_INVOKE_ON_CANCEL | SUCCESS | ERROR */
+                (void)PoCallDriver(e->lower, Irp);
+                return STATUS_PENDING;
             }
-            int rc = qcom_iris_core_deinit(&e->core);
-            if (e->vpu_va && e->cc_state.controller_on) {
-                iris_irq_mask_hw(e);
-            }
-            KeFlushQueuedDpcs();
-            __atomic_store_n(&e->irq_pending, 0, __ATOMIC_RELEASE);
-            /* A cold S4/D3 cycle loses programmed PLL/clocks; force-release RPMh votes regardless of deinit rc. */
-            e->cc_state.configured = false;
-            BOOLEAN released = iris_set_rpmh(e, FALSE);
-            klog_str(&g_IrisLog, "IRIS_POWER: D3 deinit="); klog_hex32(&g_IrisLog, (uint32_t)rc);
-            klog_str(&g_IrisLog, " votes_released="); klog_u32(&g_IrisLog, released);
-            klog_nl(&g_IrisLog); klog_flush(&g_IrisLog, g_IrisLogPath);
-            iris_unlock(e);
-        } else if (dstate == PowerDeviceD0) {
-            /* DO_POWER_PAGABLE dispatches here at PASSIVE_LEVEL. Keep D3 gating
-             * in place until the lower device has finished its D0 transition. */
-            KEVENT completed;
-            KeInitializeEvent(&completed, NotificationEvent, FALSE);
-            PoStartNextPowerIrp(Irp);
-            /* WDK IoCopyCurrentIrpStackLocationToNext / IoSetCompletionRoutine
-             * are macros, so replicate them using the minimal WDM declarations. */
-            PIO_STACK_LOCATION next = sl - 1;
-            memcpy(next, sl, offsetof(IO_STACK_LOCATION, CompletionRoutine));
-            next->CompletionRoutine = (PVOID)IrisLowerPowerComplete;
-            next->Context = &completed;
-            next->Control = 0xE0U; /* SL_INVOKE_ON_CANCEL | SUCCESS | ERROR */
-            NTSTATUS status = PoCallDriver(e->lower, Irp);
-            if (status == STATUS_PENDING) {
-                (void)KeWaitForSingleObject(&completed, Executive, KernelMode, FALSE, NULL);
-            }
-            status = Irp->IoStatus.Status;
-            if (NT_SUCCESS(status)) {
-                iris_lock(e);
-                if (e->power_d3) {
-                    e->smmu_restore_pending = TRUE;
-                    int rc = iris_smmu_resume_restore(e);
-                    klog_str(&g_IrisLog, "IRIS_POWER: D0 SMMU restore=");
-                    klog_hex32(&g_IrisLog, (uint32_t)rc);
+        } else if (sl->Parameters.Power.Type == DevicePowerState) {
+            ULONG dstate = sl->Parameters.Power.State;
+            if (dstate >= PowerDeviceD3) {
+                IRIS_POWER_STATE pstate;
+                pstate.DeviceState = dstate;
+                (void)PoSetPowerState(Dev, DevicePowerState, pstate);
+                if (e->started && e->hw_ready) {
+                    /* Gate new IRQs and drain ISR/DPC before taking core_mutex to serialize with IrisIrqWorker. */
+                    __atomic_store_n(&e->power_d3, 1, __ATOMIC_RELEASE);
+                    if (e->vpu_va && e->cc_state.controller_on) {
+                        iris_irq_mask_hw(e);
+                    } else {
+                        __atomic_store_n(&e->irq_enabled, 0, __ATOMIC_RELEASE);
+                    }
+                    KeFlushQueuedDpcs();
+                    __atomic_store_n(&e->irq_pending, 0, __ATOMIC_RELEASE);
+
+                    iris_lock(e);
+                    e->recovery_armed = 0;
+                    e->suspend_armed  = 0;
+                    for (uint32_t i = 0; i < MAX_SESSIONS; i++) {
+                        IRIS_USER_SESSION *us = e->sessions[i];
+                        if (!us) continue;
+                        qcom_iris_session_fail(&us->sess, HFI_ERROR_FATAL);
+                        us->out_started     = FALSE;
+                        us->enc_started     = FALSE;
+                        us->drc_pending     = FALSE;
+                        us->drc_last_seen   = FALSE;
+                        us->draining        = FALSE;
+                        us->drain_last_seen = FALSE;
+                        for (uint32_t k = 0; k < MAX_INPUT_BUFS; k++) us->in_buf_busy[k] = FALSE;
+                        for (uint32_t k = 0; k < MAX_OUTPUT_BUFS; k++) us->out_buf_in_hw[k] = FALSE;
+                    }
+                    int rc = qcom_iris_core_deinit(&e->core);
+                    if (e->vpu_va && e->cc_state.controller_on) {
+                        iris_irq_mask_hw(e);
+                    }
+                    __atomic_store_n(&e->irq_enabled, 0, __ATOMIC_RELEASE);
+                    KeFlushQueuedDpcs();
+                    __atomic_store_n(&e->irq_pending, 0, __ATOMIC_RELEASE);
+                    /* A cold S4/D3 cycle loses programmed PLL/clocks, SMMU CB, and VPU power/firmware state;
+                     * unconditionally reset software state and force-release RPMh votes regardless of deinit rc. */
+                    e->cc_state.configured    = false;
+                    e->cc_state.controller_on = false;
+                    e->cc_state.hardware_on   = false;
+                    e->mmu.programmed         = false;
+                    e->core.powered           = false;
+                    e->core.suspended         = false;
+                    e->core.firmware_loaded   = false;
+                    e->core.usage             = 0;
+                    e->core.state             = QcomIrisCoreDeinit;
+                    e->smmu_restore_pending   = TRUE;
+                    BOOLEAN released = iris_set_rpmh(e, FALSE);
+                    klog_str(&g_IrisLog, "IRIS_POWER: D3 deinit="); klog_hex32(&g_IrisLog, (uint32_t)rc);
+                    klog_str(&g_IrisLog, " votes_released="); klog_u32(&g_IrisLog, released);
                     klog_nl(&g_IrisLog); klog_flush(&g_IrisLog, g_IrisLogPath);
-                    __atomic_store_n(&e->power_d3, 0, __ATOMIC_RELEASE);
+                    iris_unlock(e);
                 }
-                iris_unlock(e);
+            } else if (dstate == PowerDeviceD0) {
+                /* DO_POWER_PAGABLE dispatches here at PASSIVE_LEVEL. Keep D3 gating
+                 * in place until the lower device has finished its D0 transition. */
+                KEVENT completed;
+                KeInitializeEvent(&completed, NotificationEvent, FALSE);
+                /* WDK IoCopyCurrentIrpStackLocationToNext / IoSetCompletionRoutine
+                 * are macros, so replicate them using the minimal WDM declarations. */
+                PIO_STACK_LOCATION next = sl - 1;
+                memcpy(next, sl, offsetof(IO_STACK_LOCATION, CompletionRoutine));
+                next->CompletionRoutine = (PVOID)IrisLowerPowerComplete;
+                next->Context = &completed;
+                next->Control = 0xE0U; /* SL_INVOKE_ON_CANCEL | SUCCESS | ERROR */
+                NTSTATUS status = PoCallDriver(e->lower, Irp);
+                if (status == STATUS_PENDING) {
+                    (void)KeWaitForSingleObject(&completed, Executive, KernelMode, FALSE, NULL);
+                }
+                status = Irp->IoStatus.Status;
+                if (NT_SUCCESS(status)) {
+                    if (e->started && e->hw_ready) {
+                        iris_lock(e);
+                        if (e->power_d3) {
+                            e->smmu_restore_pending = TRUE;
+                            int rc = iris_smmu_resume_restore(e);
+                            klog_str(&g_IrisLog, "IRIS_POWER: D0 SMMU restore=");
+                            klog_hex32(&g_IrisLog, (uint32_t)rc);
+                            klog_nl(&g_IrisLog); klog_flush(&g_IrisLog, g_IrisLogPath);
+                            __atomic_store_n(&e->power_d3, 0, __ATOMIC_RELEASE);
+                        }
+                        iris_unlock(e);
+                    }
+                    IRIS_POWER_STATE pstate;
+                    pstate.DeviceState = PowerDeviceD0;
+                    (void)PoSetPowerState(Dev, DevicePowerState, pstate);
+                }
+                PoStartNextPowerIrp(Irp);
+                IoCompleteRequest(Irp, IO_NO_INCREMENT);
+                return status;
             }
-            IoCompleteRequest(Irp, IO_NO_INCREMENT);
-            return status;
         }
+    } else if (sl->MinorFunction == IRP_MN_QUERY_POWER) {
+        Irp->IoStatus.Status = STATUS_SUCCESS;
     }
+
     PoStartNextPowerIrp(Irp);
     IoSkipCurrentIrpStackLocation(Irp);
     return PoCallDriver(e->lower, Irp);
