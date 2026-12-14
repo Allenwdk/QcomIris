@@ -3,17 +3,16 @@
 > [!CAUTION]
 > **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
 
-Qualcomm SM8550 Iris VPU Gen2 hardware video decode/encode kernel driver (`H.264`, `HEVC`, `VP9`, `AV1`, v2.3.0) and Media Foundation Transform (`WinQcomIrisMft.dll`, ARM64X + x86) for Windows 11 ARM64 on Xiaomi Pad 6S Pro (`sheng`).
+Qualcomm SM7675 Iris v3 hardware video decode and encode driver for Windows 11 ARM64 on Xiaomi Pad 7 (`uke`). This branch tracks [SharkyWoA/QcomIris](https://github.com/SharkyWoA/QcomIris) and keeps the platform-specific power, SMMU and firmware paths for `vpu30_2v`.
 
-## Highlights
+## Pad 7 package
 
-- **Iris VPU Gen2 Kernel Driver** (`src/`, `include/`, `kits/ArmSmmu4K/`):
-  - HFI Gen2 command/buffer protocol, 4 KiB ARM SMMU IOVA mapping (`ArmSmmu4K`), up to 24 output buffers, and Gen2 rate-control
-  - Hardware decode across 7 D3D11VA profiles (`H.264`, `HEVC` 8-bit & 10-bit `P010`, `VP9`, `AV1`) and 10-bit `P010` HEVC Main10 hardware encode
-- **Media Foundation & D3D11VA Interop**:
-  - `MF_SA_D3D11_AWARE` MFT (`WinQcomIrisMft.dll`) pairing with [`SharkyWoA/Adreno740-D3D11-DXVK`](https://github.com/SharkyWoA/Adreno740-D3D11-DXVK) for zero-copy hardware playback and encoding
+* `kmd/QcomIris.inf` installs version 2.6.1.3 for `ACPI\QCOM0733` and `ACPI\UKEV0001`. Extract the stock firmware separately to `%SystemRoot%\System32\drivers\WinUkeFw\fw_video\vpu30_2v.mbn`. It is not part of the driver catalog.
+* `IOCTL_IRIS_GET_INFO` exposes the hardware codec mask. Expect `0x7` for H.264, HEVC and VP9 decode. H.264 and HEVC encode are available. This firmware rejects AV1 sessions with `-95`.
+* Compile both the ARM64X and x86 Media Foundation transforms with `QCOM_IRIS_NO_AV1`. Register each installed DLL using the matching System32 or SysWOW64 copy of regsvr32. The [D3D11VA bridge](https://github.com/Allenwdk/Adreno740-D3D11-DXVK) checks the same runtime mask before advertising profiles or creating a session.
+* Build with [build_uke_vpu_pack.py](https://github.com/Allenwdk/SharkyWoA-uke/blob/main/scripts/build_uke_vpu_pack.py). After installation, run `iris_verify.exe` elevated. It registers the native MFT, checks its decoder and encoder CLSIDs, compares a decoded 128×128 NV12 frame against its reference hash, probes the other codec sessions and submits an H.264 and HEVC encode. Both `IRIS_HARDWARE=PASS` and `IRIS_MFT=PASS` are required. Repeat after S4 and check `winuke_iris.log` for successful D0 SMMU restoration.
+* For a full NV12 comparison, run `iris_readback.exe` from the generated `tools` directory. The packer uses FFmpeg with libx264, libx265 and libvpx-vp9 to encode three keyframes and decode the matching software references. The test compares all 24,576 bytes per frame and reports `IRIS_READBACK=PASS` only if all three hardware outputs match. Keep the sample and reference files together.
 
-Part of [`SharkyWoA/SharkyWoA-sheng`](https://github.com/SharkyWoA/SharkyWoA-sheng).
 
 ## License
 

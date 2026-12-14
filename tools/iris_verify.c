@@ -32,7 +32,8 @@ typedef HRESULT (*PFN_CoInit)(LPVOID, DWORD);
 typedef void    (*PFN_CoUninit)(void);
 typedef HRESULT (*PFN_MFStartup)(ULONG, DWORD);
 typedef HRESULT (*PFN_MFShutdown)(void);
-typedef HRESULT (*PFN_MFTEnumEx)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO *, const MFT_REGISTER_TYPE_INFO *, void ***, UINT32 *);
+typedef HRESULT (*PFN_MFTEnum)(GUID, UINT32, MFT_REGISTER_TYPE_INFO *, MFT_REGISTER_TYPE_INFO *, void *, GUID **, UINT32 *);
+typedef void (*PFN_CoTaskMemFree)(void *);
 typedef HRESULT (*PFN_DllReg)(void);
 
 void *memset(void *d, int v, size_t n) { uint8_t *p=(uint8_t*)d; for(size_t i=0;i<n;i++) p[i]=(uint8_t)v; return d; }
@@ -74,7 +75,28 @@ static void flush_log(void) {
     }
 }
 
-static void probe_dec_open(HANDLE h, uint32_t codec, const char *name) {
+/* MFTEnumEx counts unrelated system codecs as well. Inspect the CLSID returned
+ * by MFTEnum so an installed software decoder cannot satisfy an Iris check. */
+static int iris_registered(PFN_MFTEnum enumerate, PFN_CoTaskMemFree release,
+                           GUID category, MFT_REGISTER_TYPE_INFO *type, BOOL encoder) {
+    const GUID expected = { 0x7A85501DU, 0x3C14U, 0x4F90U,
+                            {0xB2,0x17,0x53,0x48,0x45,0x4E,0x47,(uint8_t)(encoder ? 2 : 1)} };
+    GUID *ids = NULL;
+    UINT32 count = 0;
+    HRESULT hr = enumerate(category, 0, encoder ? NULL : type, encoder ? type : NULL,
+                           NULL, &ids, &count);
+    if (hr < 0) return -1;
+    int matched = 0;
+    for (UINT32 i = 0; i < count; ++i) {
+        size_t j = 0;
+        while (j < sizeof(GUID) && ((const uint8_t *)&ids[i])[j] == ((const uint8_t *)&expected)[j]) ++j;
+        if (j == sizeof(GUID)) ++matched;
+    }
+    release(ids);
+    return matched;
+}
+
+static BOOL probe_dec_open(HANDLE h, uint32_t codec, const char *name, uint32_t mask) {
     WIN_IRIS_OPEN_REQ oreq = { codec, 1280U, 720U, 0U };
     WIN_IRIS_OPEN_RESP oresp;
     memset(&oresp, 0, sizeof(oresp));
@@ -85,13 +107,17 @@ static void probe_dec_open(HANDLE h, uint32_t codec, const char *name) {
     lg_str(" rc="); lg_i32(oresp.status);
     lg_str("\r\n");
     flush_log();
-    if (ok && oresp.status == 0 && oresp.session_handle != 0U) {
+    if (!ok || ret < sizeof(oresp)) return 0;
+    if (oresp.status == 0 && oresp.session_handle != 0U) {
         WIN_IRIS_CLOSE_REQ creq = { oresp.session_handle, 0U };
-        (void)DeviceIoControl(h, IOCTL_IRIS_CLOSE_SESSION, &creq, sizeof(creq), NULL, 0, &ret, NULL);
+        return DeviceIoControl(h, IOCTL_IRIS_CLOSE_SESSION, &creq, sizeof(creq), NULL, 0, &ret, NULL) &&
+               (mask & (1U << codec)) != 0;
     }
+    return !(mask & (1U << codec)) && oresp.status == -95 && !oresp.session_handle;
 }
 
-static void probe_enc(HANDLE h, uint32_t codec, const char *name) {
+static BOOL probe_enc(HANDLE h, uint32_t codec, const char *name) {
+    BOOL encoded = 0;
     IRIS_ENC_CREATE_REQ creq = { codec, 128U, 128U, 30U, IRIS_ENC_CFG_PREPEND_SPSPPS };
     IRIS_ENC_CREATE_RESP cresp;
     memset(&cresp, 0, sizeof(cresp));
@@ -105,7 +131,7 @@ static void probe_enc(HANDLE h, uint32_t codec, const char *name) {
     lg_str(" scan="); lg_u32(cresp.aligned_scanline);
     lg_str("\r\n");
     flush_log();
-    if (!ok || cresp.status != 0 || cresp.session_handle == 0U) return;
+    if (!ok || ret < sizeof(cresp) || cresp.status != 0 || cresp.session_handle == 0U) return 0;
 
     IRIS_ENC_CONFIG_REQ cfg;
     IRIS_ENC_CONFIG_RESP cfgr;
@@ -125,7 +151,7 @@ static void probe_enc(HANDLE h, uint32_t codec, const char *name) {
     lg_str("\r\n");
     flush_log();
 
-    if (ok && cfgr.status == 0) {
+    if (ok && ret >= sizeof(cfgr) && cfgr.status == 0) {
         const uint32_t nv12_sz = 128U * 128U * 3U / 2U;
         IRIS_ENC_SUBMIT_REQ *sreq = (IRIS_ENC_SUBMIT_REQ *)g_io;
         memset(sreq, 0, sizeof(*sreq));
@@ -148,7 +174,9 @@ static void probe_enc(HANDLE h, uint32_t codec, const char *name) {
         lg_str(" status="); lg_i32(sresp->status);
         lg_str(" out="); lg_u32(sresp->out_bytes);
         lg_str(" kf="); lg_u32(sresp->is_keyframe);
-        if (sresp->out_bytes >= 4U) {
+        if (ok && ret >= sizeof(*sresp) && !sresp->status && sresp->out_bytes >= 4U &&
+            sresp->out_bytes <= ret - sizeof(*sresp)) {
+            encoded = !bs[0] && !bs[1] && (bs[2] == 1 || (!bs[2] && bs[3] == 1));
             lg_str(" hdr=");
             lg_hex32(((uint32_t)bs[0] << 24) | ((uint32_t)bs[1] << 16) | ((uint32_t)bs[2] << 8) | bs[3]);
         }
@@ -157,10 +185,12 @@ static void probe_enc(HANDLE h, uint32_t codec, const char *name) {
     }
 
     WIN_IRIS_CLOSE_REQ cl = { cresp.session_handle, 0U };
-    (void)DeviceIoControl(h, IOCTL_IRIS_CLOSE_SESSION, &cl, sizeof(cl), NULL, 0, &ret, NULL);
+    return DeviceIoControl(h, IOCTL_IRIS_CLOSE_SESSION, &cl, sizeof(cl), NULL, 0, &ret, NULL) && encoded;
 }
 
 void mainCRTStartup(void) {
+    uint32_t mask = 0;
+    BOOL hardware = 0;
     lg_str("=== WinQcomIris Live Hardware Decode Verification ===\r\n");
     flush_log();
 
@@ -174,6 +204,7 @@ void mainCRTStartup(void) {
         BOOL ok = DeviceIoControl(h, IOCTL_IRIS_GET_INFO, NULL, 0, &info, sizeof(info), &ret, NULL);
         lg_str("GET_INFO ok="); lg_u32(ok ? 1U : 0U);
         lg_str(" state="); lg_u32(info.core_state);
+        lg_str(" codecs="); lg_hex32(info.codec_mask);
         lg_str(" init_rc="); lg_i32(info.init_rc);
         lg_str(" fw_rc="); lg_i32(info.fw_load_rc);
         lg_str(" vcc_fail="); lg_hex32(info.videocc_fail);
@@ -188,7 +219,8 @@ void mainCRTStartup(void) {
         lg_str("\r\n");
         flush_log();
 
-        if (ok && info.core_state == 2U) {
+        if (ok && ret >= sizeof(info) && info.core_state == 2U && !info.init_rc && !info.fw_load_rc) {
+            mask = info.codec_mask & WIN_IRIS_CODEC_MASK_ALL;
             WIN_IRIS_OPEN_REQ oreq = { WIN_IRIS_CODEC_H264, 128U, 128U, 0U };
             WIN_IRIS_OPEN_RESP oresp;
             memset(&oresp, 0, sizeof(oresp));
@@ -200,7 +232,7 @@ void mainCRTStartup(void) {
             lg_str("\r\n");
             flush_log();
 
-            if (ok && oresp.status == 0 && oresp.session_handle != 0U) {
+            if (ok && ret >= sizeof(oresp) && oresp.status == 0 && oresp.session_handle != 0U) {
                 WIN_IRIS_DECODE_REQ *dreq = (WIN_IRIS_DECODE_REQ *)g_io;
                 dreq->session_handle = oresp.session_handle;
                 dreq->flags          = 1U;
@@ -224,7 +256,9 @@ void mainCRTStartup(void) {
                 lg_str(" irqs="); lg_u32(dresp->irq_count);
                 lg_str("\r\n");
 
-                if (ok && dresp->status == 0 && dresp->out_bytes > 0U) {
+                if (ok && ret >= sizeof(*dresp) && !dresp->status &&
+                    dresp->out_bytes <= ret - sizeof(*dresp) && dresp->out_bytes == 128U * 128U * 3U / 2U &&
+                    dresp->out_width == 128U && dresp->out_height == 128U && dresp->frames_decoded) {
                     const uint8_t *pix = g_io + sizeof(WIN_IRIS_DECODE_RESP);
                     uint32_t fnv = 2166136261U, nonzero = 0U;
                     uint64_t y_sum = 0ULL;
@@ -238,6 +272,7 @@ void mainCRTStartup(void) {
                     uint32_t y_avg = y_n ? (uint32_t)(y_sum / y_n) : 0U;
                     uint32_t u0 = (y_n + 1U < dresp->out_bytes) ? pix[y_n] : 0U;
                     uint32_t v0 = (y_n + 1U < dresp->out_bytes) ? pix[y_n + 1U] : 0U;
+                    hardware = fnv == 0xE9C2BDC5U;
                     lg_str("NV12_VERIFY: nonzero="); lg_u32(nonzero);
                     lg_str("/"); lg_u32(dresp->out_bytes);
                     lg_str(" y_avg="); lg_u32(y_avg);
@@ -247,18 +282,20 @@ void mainCRTStartup(void) {
                     lg_str("\r\n");
                 }
                 WIN_IRIS_CLOSE_REQ creq = { oresp.session_handle, 0U };
-                (void)DeviceIoControl(h, IOCTL_IRIS_CLOSE_SESSION, &creq, sizeof(creq), NULL, 0, &ret, NULL);
+                if (!DeviceIoControl(h, IOCTL_IRIS_CLOSE_SESSION, &creq, sizeof(creq), NULL, 0, &ret, NULL)) hardware = 0;
             }
-            probe_dec_open(h, WIN_IRIS_CODEC_HEVC, "HEVC");
-            probe_dec_open(h, WIN_IRIS_CODEC_VP9,  "VP9");
-            probe_dec_open(h, WIN_IRIS_CODEC_AV1,  "AV1");
-            probe_enc(h, IRIS_CODEC_H264, "H264");
-            probe_enc(h, IRIS_CODEC_HEVC, "HEVC");
+            if (!probe_dec_open(h, WIN_IRIS_CODEC_HEVC, "HEVC", mask)) hardware = 0;
+            if (!probe_dec_open(h, WIN_IRIS_CODEC_VP9, "VP9", mask)) hardware = 0;
+            if (!probe_dec_open(h, WIN_IRIS_CODEC_AV1, "AV1", mask)) hardware = 0;
+            if (!probe_enc(h, IRIS_CODEC_H264, "H264")) hardware = 0;
+            if (!probe_enc(h, IRIS_CODEC_HEVC, "HEVC")) hardware = 0;
         }
         CloseHandle(h);
     }
     flush_log();
 
+    BOOL registered = 0;
+    BOOL verified = 0;
     /* Dynamically load ole32 + mfplat + WinQcomIrisMft.dll so static loader NEVER fails! */
     HANDLE hOle = LoadLibraryW(L"ole32.dll");
     HANDLE hMf  = LoadLibraryW(L"mfplat.dll");
@@ -270,6 +307,7 @@ void mainCRTStartup(void) {
     if (hMft) {
         PFN_DllReg pReg = (PFN_DllReg)GetProcAddress(hMft, "DllRegisterServer");
         HRESULT rhr = pReg ? pReg() : (HRESULT)0x80004005L;
+        registered = rhr >= 0;
         lg_str("MFT_REG hr="); lg_hex32((uint32_t)rhr); lg_str("\r\n");
     } else {
         lg_str("MFT_LOAD_FAIL err="); lg_u32(GetLastError()); lg_str("\r\n");
@@ -277,10 +315,11 @@ void mainCRTStartup(void) {
     if (hMf) {
         PFN_MFStartup  pStart = (PFN_MFStartup)GetProcAddress(hMf, "MFStartup");
         PFN_MFShutdown pStop  = (PFN_MFShutdown)GetProcAddress(hMf, "MFShutdown");
-        PFN_MFTEnumEx  pEnum  = (PFN_MFTEnumEx)GetProcAddress(hMf, "MFTEnumEx");
-        if (pStart && pEnum && pStart(0x00020070U, 0U) >= 0) {
+        PFN_MFTEnum pEnum = (PFN_MFTEnum)GetProcAddress(hMf, "MFTEnum");
+        PFN_CoTaskMemFree pFree = hOle ? (PFN_CoTaskMemFree)GetProcAddress(hOle, "CoTaskMemFree") : NULL;
+        if (pStart && pEnum && pFree && pStart(0x00020070U, 0U) >= 0) {
             static const GUID kCat = { 0xD6C02D4BU, 0x6833U, 0x45B4U, {0x97,0x1A,0x05,0xA4,0xB0,0x4B,0xAB,0x91} };
-            static const GUID kEnc = { 0xF79EAC7DU, 0xE545U, 0x4387U, {0x9D,0xEE,0xD6,0x47,0xD7,0xBD,0xE4,0x2A} };
+            static const GUID kEnc = { 0xF79EAC7DU, 0xE545U, 0x4387U, {0xBD,0xEE,0xD6,0x47,0xD7,0xBD,0xE4,0x2A} };
             static const GUID kVid = { 0x73646976U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
             static const GUID kH264= { 0x34363248U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
             static const GUID kHEVC= { 0x43564548U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
@@ -288,21 +327,17 @@ void mainCRTStartup(void) {
             static const GUID kAV1 = { 0x31305641U, 0x0000U, 0x0010U, {0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71} };
             const GUID *codecs[4] = { &kH264, &kHEVC, &kVP9, &kAV1 };
             const char *names[4]  = { "H264", "HEVC", "VP9", "AV1" };
-            lg_str("MFT_ENUM:");
-            for (int i = 0; i < 4; i++) {
-                MFT_REGISTER_TYPE_INFO ti = { kVid, *codecs[i] };
-                void **acts = NULL; UINT32 cnt = 0;
-                HRESULT ehr = pEnum(kCat, 0x00000001U | 0x00000040U, &ti, NULL, &acts, &cnt);
-                lg_str(" "); lg_str(names[i]); lg_str("="); lg_u32((ehr >= 0) ? cnt : 0U);
+            verified = 1;
+            for (int encoder = 0; encoder <= 1; ++encoder) {
+                lg_str(encoder ? "IRIS_MFT_ENC:" : "IRIS_MFT_DEC:");
+                for (int i = 0; i < (encoder ? 2 : 4); ++i) {
+                    MFT_REGISTER_TYPE_INFO type = { kVid, *codecs[i] };
+                    int count = iris_registered(pEnum, pFree, encoder ? kEnc : kCat, &type, encoder);
+                    lg_str(" "); lg_str(names[i]); lg_str("="); lg_i32(count);
+                    if (count != (encoder || (mask & (1U << i)) ? 1 : 0)) verified = 0;
+                }
+                lg_str("\r\n");
             }
-            lg_str("\r\nMFT_ENC_ENUM:");
-            for (int i = 0; i < 2; i++) {
-                MFT_REGISTER_TYPE_INFO to = { kVid, *codecs[i] };
-                void **acts = NULL; UINT32 cnt = 0;
-                HRESULT ehr = pEnum(kEnc, 0x00000001U | 0x00000040U, NULL, &to, &acts, &cnt);
-                lg_str(" "); lg_str(names[i]); lg_str("="); lg_u32((ehr >= 0) ? cnt : 0U);
-            }
-            lg_str("\r\n");
             if (pStop) pStop();
         }
     }
@@ -310,6 +345,8 @@ void mainCRTStartup(void) {
         PFN_CoUninit pUn = (PFN_CoUninit)GetProcAddress(hOle, "CoUninitialize");
         if (pUn) pUn();
     }
+    lg_str(hardware ? "IRIS_HARDWARE=PASS" : "IRIS_HARDWARE=FAIL");
+    lg_str(registered && verified ? " IRIS_MFT=PASS\r\n" : " IRIS_MFT=FAIL\r\n");
     flush_log();
-    ExitProcess(0);
+    ExitProcess((hardware ? 0U : 1U) | (registered && verified ? 0U : 2U));
 }

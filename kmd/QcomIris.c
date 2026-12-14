@@ -3095,7 +3095,7 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     e->rpmh_mask = 0U;
     e->has_irq_desc = FALSE;
     klog_reset(&g_IrisLog);
-    klog_str(&g_IrisLog, "=== QcomIris v2.6.1.0-uke (SM7675 Iris v3 / vpu30_2v Hardware Video Codec) ===\r\n");
+    klog_str(&g_IrisLog, "=== QcomIris v2.6.1.3-uke (SM7675 Iris v3 / vpu30_2v Hardware Video Codec) ===\r\n");
 
     e->sess_ops.context         = e;
     e->sess_ops.send            = sess_send_cb;

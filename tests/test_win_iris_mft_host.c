@@ -264,6 +264,12 @@ static void test_mft_lifecycle(void) {
     MockMT mt_tiny = { &g_MockMTVtbl, MFMediaType_Video_g, MFVideoFormat_H264_g, (16ULL << 32) | 16ULL };
     assert(m->lpVtbl->SetInputType(m, 0, (IMFMediaType *)&mt_tiny, 0) == MF_E_INVALIDMEDIATYPE);
 
+#ifdef QCOM_IRIS_NO_AV1
+    const GUID av1 = { 0x31305641U, 0, 0x10, {0x80,0,0,0xaa,0,0x38,0x9b,0x71} };
+    MockMT mt_av1 = { &g_MockMTVtbl, MFMediaType_Video_g, av1, (128ULL << 32) | 128ULL };
+    assert(m->lpVtbl->SetInputType(m, 0, (IMFMediaType *)&mt_av1, 0) == MF_E_INVALIDMEDIATYPE);
+#endif
+
     /* Negotiate H.264 128x128 -> NV12 */
     MockMT mt_h264 = { &g_MockMTVtbl, MFMediaType_Video_g, MFVideoFormat_H264_g, (128ULL << 32) | 128ULL };
     assert(m->lpVtbl->SetInputType(m, 0, (IMFMediaType *)&mt_h264, 0) == S_OK);
