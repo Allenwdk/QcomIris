@@ -339,11 +339,16 @@ typedef struct _IRIS_USER_SESSION {
     uint32_t                  zero_out_seq;
 } IRIS_USER_SESSION;
 
+#include "iris_log.h"
+
 typedef struct _IRIS_EXT {
     PDEVICE_OBJECT     fdo;
     PDEVICE_OBJECT     pdo;
     PDEVICE_OBJECT     lower;
+    IRIS_LOG          *log;
     uint32_t           open_handles;
+    uint32_t           open_log_count;
+    uint32_t           attach_log_count;
     BOOLEAN            started;
     BOOLEAN            hw_ready;
     volatile LONG      power_d3;
@@ -425,8 +430,6 @@ typedef struct _IRIS_EXT {
     PCALLBACK_OBJECT   dmabuf_cb;
 } IRIS_EXT;
 
-static WINSHENG_KLOG g_IrisLog;
-static const WCHAR   g_IrisLogPath[]       = L"\\??\\C:\\Users\\Public\\winuke_iris.log";
 static const WCHAR   g_IrisFwPath[]        = L"\\??\\C:\\Windows\\System32\\drivers\\WinUkeFw\\fw_video\\vpu30_2v.mbn";
 static const WCHAR   g_IrisDevName[]       = L"\\Device\\QcomIris";
 static const WCHAR   g_IrisSymLink[]       = L"\\DosDevices\\QcomIris";
@@ -878,10 +881,14 @@ static BOOLEAN iris_set_rpmh(IRIS_EXT *e, BOOLEAN on) {
         if (NT_SUCCESS(status[i])) {
             succeeded |= 1U << i;
         } else {
-            klog_str(&g_IrisLog, "IRIS_RPMH: on="); klog_u32(&g_IrisLog, on);
-            klog_str(&g_IrisLog, " vote="); klog_u32(&g_IrisLog, i);
-            klog_str(&g_IrisLog, " status="); klog_hex32(&g_IrisLog, (uint32_t)status[i]);
-            klog_nl(&g_IrisLog);
+            {
+                KIRQL log_irql;
+                WINSHENG_KLOG *line = iris_log_begin(e->log, &log_irql);
+                klog_str(line, "IRIS_RPMH: on="); klog_u32(line, on);
+                klog_str(line, " vote="); klog_u32(line, i);
+                klog_str(line, " status="); klog_hex32(line, (uint32_t)status[i]);
+                iris_log_end(e->log, log_irql);
+            }
         }
     }
     if (on) {
@@ -1026,10 +1033,14 @@ static int cb_load_firmware(void *ctx) {
     ExFreePoolWithTag(img, IRIS_POOL_TAG);
     ZwClose(fw.fh);
     e->fw_load_rc = rc;
-    klog_str(&g_IrisLog, "IRIS_FW_LOAD: rc="); klog_hex32(&g_IrisLog, (uint32_t)rc);
-    klog_str(&g_IrisLog, " scm_x0="); klog_hex32(&g_IrisLog, (uint32_t)e->scm_x0);
-    klog_str(&g_IrisLog, " scm_x1="); klog_hex32(&g_IrisLog, (uint32_t)e->scm_x1);
-    klog_nl(&g_IrisLog); klog_flush(&g_IrisLog, g_IrisLogPath);
+    {
+        KIRQL log_irql;
+        WINSHENG_KLOG *line = iris_log_begin(e->log, &log_irql);
+        klog_str(line, "IRIS_FW_LOAD: rc="); klog_hex32(line, (uint32_t)rc);
+        klog_str(line, " scm_x0="); klog_hex32(line, (uint32_t)e->scm_x0);
+        klog_str(line, " scm_x1="); klog_hex32(line, (uint32_t)e->scm_x1);
+        iris_log_end(e->log, log_irql);
+    }
     return rc;
 }
 
@@ -1102,7 +1113,7 @@ static int cb_power_off_ctrl(void *ctx) {
     wr32(e->vpu_va, lpi, 0U);
     for (unsigned i = 0; rd32(e->vpu_va, lpi_status) != 0U; ++i) {
         if (i == 10U) {
-            klog_str(&g_IrisLog, "IRIS_POWER: lpi_status timeout, forcing controller reset\r\n");
+            iris_log_text(e->log, "IRIS_POWER: lpi_status timeout, forcing controller reset");
             break;
         }
         cb_delay_us(e, 200U);
@@ -1117,7 +1128,7 @@ static int cb_power_off_ctrl(void *ctx) {
     wr32(e->vpu_va, noc_reset, rd32(e->vpu_va, noc_reset) | 1U);
     for (unsigned i = 0; (rd32(e->vpu_va, spare) & 1U) != 0U; ++i) {
         if (i == 50U) {
-            klog_str(&g_IrisLog, "IRIS_POWER: noc spare poll timeout, continuing reset\r\n");
+            iris_log_text(e->log, "IRIS_POWER: noc spare poll timeout, continuing reset");
             break;
         }
         sleep_ms(1U);
@@ -1202,9 +1213,8 @@ static void cb_schedule_suspend(void *ctx, unsigned ms) {
 }
 static uint64_t cb_now_ms(void *ctx) { (void)ctx; return now_ms_host(); }
 static void cb_log_fw(void *ctx, const char *text) {
-    (void)ctx;
-    klog_str(&g_IrisLog, "IRIS_FW: "); klog_str(&g_IrisLog, text); klog_nl(&g_IrisLog);
-    klog_flush(&g_IrisLog, g_IrisLogPath);
+    IRIS_EXT *e = (IRIS_EXT *)ctx;
+    iris_log_firmware(e->log, text);
 }
 
 static const struct qcom_iris_core_ops g_CoreOps = {
@@ -1344,11 +1354,13 @@ static VOID IrisPmWorker(PVOID Ctx) {
             e->recovery_armed = 0;
             if (e->started && e->hw_ready && !e->power_d3 && e->core.state == QcomIrisCoreError) {
                 qcom_iris_core_recover(&e->core);
-                klog_str(&g_IrisLog, "IRIS_PM: core recovery completed state=");
-                klog_u32(&g_IrisLog, (uint32_t)e->core.state);
-                klog_str(&g_IrisLog, " recoveries=");
-                klog_u32(&g_IrisLog, (uint32_t)e->core.recoveries);
-                klog_nl(&g_IrisLog); klog_flush(&g_IrisLog, g_IrisLogPath);
+                KIRQL log_irql;
+                WINSHENG_KLOG *line = iris_log_begin(e->log, &log_irql);
+                klog_str(line, "IRIS_PM: core recovery completed state=");
+                klog_u32(line, (uint32_t)e->core.state);
+                klog_str(line, " recoveries=");
+                klog_u32(line, (uint32_t)e->core.recoveries);
+                iris_log_end(e->log, log_irql);
             }
             iris_unlock(e);
             continue;
@@ -1573,11 +1585,15 @@ static int iris_ensure_core_ready(IRIS_EXT *e) {
         qcom_iris_core_put(&e->core);
     }
     e->init_rc = rc;
-    klog_str(&g_IrisLog, "IRIS_CORE_INIT: rc="); klog_hex32(&g_IrisLog, (uint32_t)rc);
-    klog_str(&g_IrisLog, " state="); klog_u32(&g_IrisLog, (uint32_t)e->core.state);
-    klog_str(&g_IrisLog, " fw="); klog_str(&g_IrisLog, e->core.version);
-    klog_str(&g_IrisLog, " irqs="); klog_u32(&g_IrisLog, e->irq_count);
-    klog_nl(&g_IrisLog); klog_flush(&g_IrisLog, g_IrisLogPath);
+    {
+        KIRQL log_irql;
+        WINSHENG_KLOG *line = iris_log_begin(e->log, &log_irql);
+        klog_str(line, "IRIS_CORE_INIT: rc="); klog_hex32(line, (uint32_t)rc);
+        klog_str(line, " state="); klog_u32(line, (uint32_t)e->core.state);
+        klog_str(line, " fw="); klog_str(line, e->core.version);
+        klog_str(line, " irqs="); klog_u32(line, e->irq_count);
+        iris_log_end(e->log, log_irql);
+    }
     return rc;
 }
 
@@ -1785,8 +1801,7 @@ static NTSTATUS IrisCreateClose(PDEVICE_OBJECT Dev, PIRP Irp) {
                 for (uint32_t i = 0; i < MAX_SESSIONS; i++) iris_destroy_session(e, i);
                 if (e->core.state != QcomIrisCoreDeinit) {
                     qcom_iris_core_deinit(&e->core);
-                    klog_str(&g_IrisLog, "IRIS_CORE_DEINIT: idle power-off ok\r\n");
-                    klog_flush(&g_IrisLog, g_IrisLogPath);
+                    iris_log_text(e->log, "IRIS_CORE_DEINIT: idle power-off ok");
                 }
             }
         }
@@ -1854,7 +1869,6 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
             break;
         }
 
-        BOOLEAN flush_open_log = FALSE;
         iris_lock(e);
         int rc = iris_ensure_core_ready(e);
         uint32_t slot = MAX_SESSIONS;
@@ -1898,26 +1912,26 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                 if (rc != 0) {
                     iris_destroy_session(e, slot);
                 } else {
-                    static uint32_t s_open_log_cnt = 0U;
                     resp->session_handle = slot + 1U;
                     resp->output_width   = us->sess.dst_stride;
                     resp->output_height  = us->sess.dst_height;
-                    if (__atomic_add_fetch(&s_open_log_cnt, 1U, __ATOMIC_RELAXED) <= 16U) {
-                        klog_str(&g_IrisLog, "IRIS_OPEN: slot="); klog_u32(&g_IrisLog, slot + 1U);
-                        klog_str(&g_IrisLog, " codec="); klog_u32(&g_IrisLog, req.codec);
-                        klog_str(&g_IrisLog, " "); klog_u32(&g_IrisLog, req.coded_width);
-                        klog_str(&g_IrisLog, "x"); klog_u32(&g_IrisLog, req.coded_height);
-                        klog_str(&g_IrisLog, " dec_order="); klog_u32(&g_IrisLog, us->decode_order ? 1U : 0U);
-                        klog_str(&g_IrisLog, " zc="); klog_u32(&g_IrisLog, us->external_out_bufs ? 1U : 0U);
-                        klog_nl(&g_IrisLog);
-                        flush_open_log = TRUE;
+                    if (e->open_log_count < 16U) {
+                        ++e->open_log_count;
+                        KIRQL log_irql;
+                        WINSHENG_KLOG *line = iris_log_begin(e->log, &log_irql);
+                        klog_str(line, "IRIS_OPEN: slot="); klog_u32(line, slot + 1U);
+                        klog_str(line, " codec="); klog_u32(line, req.codec);
+                        klog_str(line, " "); klog_u32(line, req.coded_width);
+                        klog_str(line, "x"); klog_u32(line, req.coded_height);
+                        klog_str(line, " dec_order="); klog_u32(line, us->decode_order ? 1U : 0U);
+                        klog_str(line, " zc="); klog_u32(line, us->external_out_bufs ? 1U : 0U);
+                        iris_log_end(e->log, log_irql);
                     }
                 }
             }
         }
         resp->status = rc;
         iris_unlock(e);
-        if (flush_open_log) klog_flush(&g_IrisLog, g_IrisLogPath);
         info = sizeof(WIN_IRIS_OPEN_RESP);
         break;
     }
@@ -2241,22 +2255,19 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                 resp->output_height  = us->sc_info.output_height ? us->sc_info.output_height : us->sess.dst_height;
             }
         }
-        BOOLEAN flush_zc_log = FALSE;
-        {
-            static uint32_t s_zc_log_cnt = 0U;
-            if (rc != 0 || __atomic_add_fetch(&s_zc_log_cnt, 1U, __ATOMIC_RELAXED) <= 8U) {
-                klog_str(&g_IrisLog, "IRIS_ZC_ATTACH: slot="); klog_u32(&g_IrisLog, req.session_handle);
-                klog_str(&g_IrisLog, " n="); klog_u32(&g_IrisLog, req.buf_count);
-                klog_str(&g_IrisLog, " sz="); klog_u32(&g_IrisLog, us->out_buf_size);
-                klog_str(&g_IrisLog, " rc="); klog_hex32(&g_IrisLog, (uint32_t)rc);
-                klog_nl(&g_IrisLog);
-                flush_zc_log = TRUE;
-            }
+        if (rc != 0 || e->attach_log_count < 8U) {
+            if (!rc) ++e->attach_log_count;
+            KIRQL log_irql;
+            WINSHENG_KLOG *line = iris_log_begin(e->log, &log_irql);
+            klog_str(line, "IRIS_ZC_ATTACH: slot="); klog_u32(line, req.session_handle);
+            klog_str(line, " n="); klog_u32(line, req.buf_count);
+            klog_str(line, " sz="); klog_u32(line, us->out_buf_size);
+            klog_str(line, " rc="); klog_hex32(line, (uint32_t)rc);
+            iris_log_end(e->log, log_irql);
         }
         resp->status = rc;
         iris_session_release_locked(e, us);
         iris_unlock(e);
-        if (flush_zc_log) klog_flush(&g_IrisLog, g_IrisLogPath);
         info = sizeof(WIN_IRIS_ATTACH_BUFS_RESP);
         break;
     }
@@ -2889,7 +2900,7 @@ static NTSTATUS IrisCompleteHwInit(IRIS_EXT *e) {
     pa.QuadPart = (LONGLONG)PA_APPS_SMMU;          e->smmu_gr_va = (volatile uint8_t *)MmMapIoSpace(pa, APPS_SMMU_GR_BYTES, MmNonCached);
 
     if (!e->vpu_va || !e->gcc_va || !e->videocc_va || !e->smmu_gr_va) {
-        klog_str(&g_IrisLog, "IRIS_START: MMIO map failed\r\n");
+        iris_log_text(e->log, "IRIS_START: MMIO map failed");
         fail_st = STATUS_INSUFFICIENT_RESOURCES;
         goto fail;
     }
@@ -2962,14 +2973,18 @@ static NTSTATUS IrisCompleteHwInit(IRIS_EXT *e) {
             }
         }
     }
-    klog_str(&g_IrisLog, "IRIS_SMMU: rc="); klog_hex32(&g_IrisLog, (uint32_t)rc);
-    klog_str(&g_IrisLog, " bank="); klog_u32(&g_IrisLog, e->smmu_cb_idx);
-    klog_str(&g_IrisLog, " smr0="); klog_u32(&g_IrisLog, e->smmu_grant.SmrIdx);
-    klog_str(&g_IrisLog, " smr1="); klog_u32(&g_IrisLog, e->smmu_extra_smr);
-    klog_str(&g_IrisLog, " asid="); klog_u32(&g_IrisLog, e->smmu_asid);
-    klog_str(&g_IrisLog, " out_bits="); klog_u32(&g_IrisLog, e->mmu.arena.config.output_bits);
-    klog_str(&g_IrisLog, " sst="); klog_hex32(&g_IrisLog, (uint32_t)sst);
-    klog_nl(&g_IrisLog);
+    {
+        KIRQL log_irql;
+        WINSHENG_KLOG *line = iris_log_begin(e->log, &log_irql);
+        klog_str(line, "IRIS_SMMU: rc="); klog_hex32(line, (uint32_t)rc);
+        klog_str(line, " bank="); klog_u32(line, e->smmu_cb_idx);
+        klog_str(line, " smr0="); klog_u32(line, e->smmu_grant.SmrIdx);
+        klog_str(line, " smr1="); klog_u32(line, e->smmu_extra_smr);
+        klog_str(line, " asid="); klog_u32(line, e->smmu_asid);
+        klog_str(line, " out_bits="); klog_u32(line, e->mmu.arena.config.output_bits);
+        klog_str(line, " sst="); klog_hex32(line, (uint32_t)sst);
+        iris_log_end(e->log, log_irql);
+    }
     if (rc != 0) {
         fail_st = !NT_SUCCESS(sst) ? sst : ((rc == -12) ? STATUS_INSUFFICIENT_RESOURCES : STATUS_UNSUCCESSFUL);
         goto fail;
@@ -2990,8 +3005,7 @@ static NTSTATUS IrisCompleteHwInit(IRIS_EXT *e) {
     rc = iris_dma_alloc_contiguous_ex(e, uc_sz, (1U << 20), MmNonCached, &e->uc_buf);
     if (rc == 0) rc = iris_dma_alloc_contiguous(e, 4096U, 4096U, &e->fw_mmap_buf);
     if (rc != 0) {
-        klog_str(&g_IrisLog, "IRIS_UC: alloc failed rc="); klog_hex32(&g_IrisLog, (uint32_t)rc);
-        klog_nl(&g_IrisLog);
+        iris_log_status(e->log, "IRIS_UC: alloc failed rc=", (uint32_t)rc);
         fail_st = (rc == -12) ? STATUS_INSUFFICIENT_RESOURCES : STATUS_UNSUCCESSFUL;
         goto fail;
     }
@@ -3031,8 +3045,7 @@ static NTSTATUS IrisCompleteHwInit(IRIS_EXT *e) {
     }
 
     if (!NT_SUCCESS(irq_st)) {
-        klog_str(&g_IrisLog, "IRIS_IRQ_CONNECT="); klog_hex32(&g_IrisLog, (uint32_t)irq_st);
-        klog_nl(&g_IrisLog);
+        iris_log_status(e->log, "IRIS_IRQ_CONNECT=", (uint32_t)irq_st);
         fail_st = irq_st;
         goto fail;
     }
@@ -3057,17 +3070,18 @@ static NTSTATUS IrisCompleteHwInit(IRIS_EXT *e) {
 
     e->hw_ready = TRUE;
 
-    klog_str(&g_IrisLog, "IRIS_IRQ_CONNECT="); klog_hex32(&g_IrisLog, (uint32_t)irq_st);
-    klog_str(&g_IrisLog, " hw_ready="); klog_u32(&g_IrisLog, e->hw_ready ? 1U : 0U);
-    klog_str(&g_IrisLog, " uc_iova="); klog_hex32(&g_IrisLog, e->uc_buf.iova);
-    klog_nl(&g_IrisLog);
-    klog_flush(&g_IrisLog, g_IrisLogPath);
+    {
+        KIRQL log_irql;
+        WINSHENG_KLOG *line = iris_log_begin(e->log, &log_irql);
+        klog_str(line, "IRIS_IRQ_CONNECT="); klog_hex32(line, (uint32_t)irq_st);
+        klog_str(line, " hw_ready="); klog_u32(line, e->hw_ready ? 1U : 0U);
+        klog_str(line, " uc_iova="); klog_hex32(line, e->uc_buf.iova);
+        iris_log_end(e->log, log_irql);
+    }
     return STATUS_SUCCESS;
 
 fail:
-    klog_str(&g_IrisLog, "IRIS_START: rollback fail_st="); klog_hex32(&g_IrisLog, (uint32_t)fail_st);
-    klog_nl(&g_IrisLog);
-    klog_flush(&g_IrisLog, g_IrisLogPath);
+    iris_log_status(e->log, "IRIS_START: rollback fail_st=", (uint32_t)fail_st);
     return fail_st;
 }
 
@@ -3078,9 +3092,13 @@ static VOID IrisArbDeferredInitWork(PDEVICE_OBJECT DeviceObject, PVOID Context) 
         if (__atomic_exchange_n(&e->hw_init_started, 1, __ATOMIC_ACQ_REL) == 0) {
             NTSTATUS arb_st = UkeArbBridgeConnect(&e->arb, 0U);
             if (NT_SUCCESS(arb_st)) {
-                klog_str(&g_IrisLog, "IRIS_ARB_DEFER_CONNECT: st=0x00000000 ch=");
-                klog_u32(&g_IrisLog, e->arb.ClientHandle);
-                klog_nl(&g_IrisLog);
+                {
+                    KIRQL log_irql;
+                    WINSHENG_KLOG *line = iris_log_begin(e->log, &log_irql);
+                    klog_str(line, "IRIS_ARB_DEFER_CONNECT: st=0x00000000 ch=");
+                    klog_u32(line, e->arb.ClientHandle);
+                    iris_log_end(e->log, log_irql);
+                }
                 NTSTATUS hw_st = IrisCompleteHwInit(e);
                 if (!NT_SUCCESS(hw_st)) {
                     UkeArbBridgeDisconnect(&e->arb, TRUE);
@@ -3121,8 +3139,9 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     e->rpmh_on = FALSE;
     e->rpmh_mask = 0U;
     e->has_irq_desc = FALSE;
-    klog_reset(&g_IrisLog);
-    klog_str(&g_IrisLog, "=== QcomIris v2.6.1.4-uke (SM7675 Iris v3 / vpu30_2v Hardware Video Codec) ===\r\n");
+    e->open_log_count = 0U;
+    e->attach_log_count = 0U;
+    iris_log_start(e->log);
 
     e->sess_ops.context         = e;
     e->sess_ops.send            = sess_send_cb;
@@ -3163,9 +3182,13 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     /* Non-blocking instant check: NEVER sleep on the PnP start thread, which would
      * deadlock uke_soc_arb (ROOT\SYSTEM\0001) during SMSSInit boot! */
     NTSTATUS arb_st = UkeArbBridgeConnect(&e->arb, 0U);
-    klog_str(&g_IrisLog, "IRIS_ARB_CONNECT: st="); klog_hex32(&g_IrisLog, (uint32_t)arb_st);
-    klog_str(&g_IrisLog, " ch="); klog_u32(&g_IrisLog, e->arb.ClientHandle);
-    klog_nl(&g_IrisLog);
+    {
+        KIRQL log_irql;
+        WINSHENG_KLOG *line = iris_log_begin(e->log, &log_irql);
+        klog_str(line, "IRIS_ARB_CONNECT: st="); klog_hex32(line, (uint32_t)arb_st);
+        klog_str(line, " ch="); klog_u32(line, e->arb.ClientHandle);
+        iris_log_end(e->log, log_irql);
+    }
     if (NT_SUCCESS(arb_st)) {
         __atomic_store_n(&e->hw_init_started, 1, __ATOMIC_RELEASE);
         NTSTATUS hw_st = IrisCompleteHwInit(e);
@@ -3180,8 +3203,7 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
      * notification (ZERO polling) and return STATUS_SUCCESS immediately. */
     e->arb_workitem = IoAllocateWorkItem(e->fdo);
     if (!e->arb_workitem) {
-        klog_str(&g_IrisLog, "IRIS_ARB_DEFER: IoAllocateWorkItem failed\r\n");
-        klog_flush(&g_IrisLog, g_IrisLogPath);
+        iris_log_text(e->log, "IRIS_ARB_DEFER: IoAllocateWorkItem failed");
         iris_cleanup_hw(e);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -3194,9 +3216,7 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
         e,
         &e->arb_pnp_notif
     );
-    klog_str(&g_IrisLog, "IRIS_ARB_DEFER: notif_st="); klog_hex32(&g_IrisLog, (uint32_t)nst);
-    klog_nl(&g_IrisLog);
-    klog_flush(&g_IrisLog, g_IrisLogPath);
+    iris_log_status(e->log, "IRIS_ARB_DEFER: notif_st=", (uint32_t)nst);
     if (!NT_SUCCESS(nst)) {
         iris_cleanup_hw(e);
         return nst;
@@ -3228,6 +3248,7 @@ static NTSTATUS IrisPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
         iris_cleanup_hw(e);
     } else if (minor == IRP_MN_REMOVE_DEVICE) {
         iris_cleanup_hw(e);
+        iris_log_destroy(e->log);
         UNICODE_STRING sym, legacy_sym;
         RtlInitUnicodeString(&sym, g_IrisSymLink);
         RtlInitUnicodeString(&legacy_sym, g_IrisLegacySymLink);
@@ -3386,9 +3407,7 @@ static NTSTATUS IrisPower(PDEVICE_OBJECT Dev, PIRP Irp) {
                     e->core.state             = QcomIrisCoreDeinit;
                     e->smmu_restore_pending   = TRUE;
                     BOOLEAN released = iris_set_rpmh(e, FALSE);
-                    klog_str(&g_IrisLog, "IRIS_POWER: D3 deinit="); klog_hex32(&g_IrisLog, (uint32_t)rc);
-                    klog_str(&g_IrisLog, " votes_released="); klog_u32(&g_IrisLog, released);
-                    klog_nl(&g_IrisLog); klog_flush(&g_IrisLog, g_IrisLogPath);
+                    iris_log_d3(e->log, rc, released);
                     iris_unlock(e);
                 }
             } else if (dstate == PowerDeviceD0) {
@@ -3415,9 +3434,7 @@ static NTSTATUS IrisPower(PDEVICE_OBJECT Dev, PIRP Irp) {
                             e->smmu_restore_pending = TRUE;
                             int rc = iris_smmu_resume_restore(e);
                             e->init_rc = rc;
-                            klog_str(&g_IrisLog, "IRIS_POWER: D0 SMMU restore=");
-                            klog_hex32(&g_IrisLog, (uint32_t)rc);
-                            klog_nl(&g_IrisLog); klog_flush(&g_IrisLog, g_IrisLogPath);
+                            iris_log_d0(e->log, rc);
                             __atomic_store_n(&e->power_d3, 0, __ATOMIC_RELEASE);
                         }
                         iris_unlock(e);
@@ -3463,8 +3480,14 @@ static NTSTATUS IrisAddDevice(PDRIVER_OBJECT Drv, PDEVICE_OBJECT Pdo) {
     KeInitializeEvent(&e->init_evt, SynchronizationEvent, FALSE);
     KeInitializeEvent(&e->pm_evt, SynchronizationEvent, FALSE);
     KeInitializeEvent(&e->core_mutex, SynchronizationEvent, TRUE); /* Signalled = unlocked */
+    e->log = iris_log_create(fdo);
+    if (!e->log) { IoDeleteDevice(fdo); return STATUS_INSUFFICIENT_RESOURCES; }
     e->lower = IoAttachDeviceToDeviceStack(fdo, Pdo);
-    if (!e->lower) { IoDeleteDevice(fdo); return STATUS_NO_SUCH_DEVICE; }
+    if (!e->lower) {
+        iris_log_destroy(e->log);
+        IoDeleteDevice(fdo);
+        return STATUS_NO_SUCH_DEVICE;
+    }
     (void)IoCreateSymbolicLink(&sym_name, &dev_name);
     (void)IoCreateSymbolicLink(&legacy_sym_name, &dev_name);
     fdo->Flags |= DO_BUFFERED_IO | DO_POWER_PAGABLE;
