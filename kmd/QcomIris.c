@@ -333,6 +333,7 @@ typedef struct _IRIS_USER_SESSION {
     IRIS_DMA_BUF              out_bufs[MAX_OUTPUT_BUFS];
     BOOLEAN                   out_buf_in_hw[MAX_OUTPUT_BUFS];
     BOOLEAN                   out_buf_held_by_gpu[MAX_OUTPUT_BUFS];
+    uint32_t                  out_buf_retry_mask;
     uint32_t                  out_buf_count;
     uint32_t                  out_buf_size;
     uint32_t                  zero_out_seq;
@@ -1477,6 +1478,26 @@ static void sess_in_done_cb(void *ctx, struct qcom_iris_session *s, const struct
         KeSetEvent(&us->ev_frame, IO_NO_INCREMENT, FALSE);
     }
 }
+static void us_retry_pending_outputs(IRIS_USER_SESSION *us) {
+    if (!us || us->out_buf_retry_mask == 0U || us->drc_pending || !us->out_started ||
+        us->sess.state != QcomIrisStreaming) {
+        return;
+    }
+    uint32_t mask = us->out_buf_retry_mask;
+    for (uint32_t k = 0; k < us->out_buf_count && k < MAX_OUTPUT_BUFS && k < 32U; k++) {
+        uint32_t bit = (1U << k);
+        if ((mask & bit) == 0U) continue;
+        if (us->out_buf_in_hw[k] || us->out_buf_held_by_gpu[k] || !us->out_bufs[k].mapped) {
+            us->out_buf_retry_mask &= ~bit;
+            continue;
+        }
+        if (qcom_iris_session_queue_output(&us->sess, k, us->out_bufs[k].iova, us->out_bufs[k].bytes) == 0) {
+            us->out_buf_in_hw[k] = TRUE;
+            us->out_buf_retry_mask &= ~bit;
+        }
+    }
+}
+
 static void sess_out_done_cb(void *ctx, struct qcom_iris_session *s, const struct qcom_iris_frame *f) {
     (void)ctx;
     IRIS_USER_SESSION *us = us_from_sess(s);
@@ -1500,6 +1521,8 @@ static void sess_out_done_cb(void *ctx, struct qcom_iris_session *s, const struc
                 if (!s->encoder) invalidate_to_poc(us->out_bufs[f->index].va, us->out_bufs[f->index].bytes);
                 if (qcom_iris_session_queue_output(s, f->index, us->out_bufs[f->index].iova, us->out_bufs[f->index].bytes) == 0)
                     us->out_buf_in_hw[f->index] = TRUE;
+                else if (f->index < 32U)
+                    us->out_buf_retry_mask |= (1U << f->index);
             }
         } else {
             /* 0-byte buffer (invisible alt-ref / EOS / PSC_LAST / skip): re-queue only if streaming normally */
@@ -1512,8 +1535,11 @@ static void sess_out_done_cb(void *ctx, struct qcom_iris_session *s, const struc
                 if (!s->encoder) invalidate_to_poc(us->out_bufs[f->index].va, us->out_bufs[f->index].bytes);
                 if (qcom_iris_session_queue_output(s, f->index, us->out_bufs[f->index].iova, us->out_bufs[f->index].bytes) == 0)
                     us->out_buf_in_hw[f->index] = TRUE;
+                else if (f->index < 32U)
+                    us->out_buf_retry_mask |= (1U << f->index);
             }
         }
+        us_retry_pending_outputs(us);
         KeSetEvent(&us->ev_frame, IO_NO_INCREMENT, FALSE);
     }
 }
@@ -2092,7 +2118,10 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                     invalidate_to_poc(us->out_bufs[idx].va, us->out_bufs[idx].bytes);
                     if (qcom_iris_session_queue_output(&us->sess, idx, us->out_bufs[idx].iova, us->out_bufs[idx].bytes) == 0)
                         us->out_buf_in_hw[idx] = TRUE;
+                    else if (idx < 32U)
+                        us->out_buf_retry_mask |= (1U << idx);
                 }
+                us_retry_pending_outputs(us);
             } else {
                 got = 0U;
             }
@@ -2157,6 +2186,7 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                 us->out_buf_in_hw[i]       = FALSE;
                 us->out_buf_held_by_gpu[i] = FALSE;
             }
+            us->out_buf_retry_mask = 0U;
             us->out_buf_count = 0U;
             us->out_buf_size  = 0U;
             us->out_started   = FALSE;
@@ -2196,10 +2226,12 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                     us->out_buf_in_hw[i]       = FALSE;
                     us->out_buf_held_by_gpu[i] = FALSE;
                 }
+                us->out_buf_retry_mask = 0U;
                 us->out_buf_count = 0U;
                 us->out_buf_size  = 0U;
                 us->out_started   = FALSE;
             } else {
+                us->out_buf_retry_mask = 0U;
                 us->out_buf_count = req.buf_count;
                 us->out_buf_size  = osz;
                 us->out_started   = TRUE;
@@ -2260,11 +2292,15 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                         us->out_bufs[k].mapped && us->sess.state == QcomIrisStreaming) {
                         if (qcom_iris_session_queue_output(&us->sess, k, us->out_bufs[k].iova, us->out_bufs[k].bytes) == 0) {
                             us->out_buf_in_hw[k] = TRUE;
+                            us->out_buf_retry_mask &= ~(1U << k);
+                        } else if (k < 32U) {
+                            us->out_buf_retry_mask |= (1U << k);
                         }
                     }
                 }
             }
         }
+        us_retry_pending_outputs(us);
 
         int rc = 0;
         BOOLEAN queued_in = FALSE;
@@ -2456,12 +2492,15 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                         if (!us->is_encoder) invalidate_to_poc(us->out_bufs[idx].va, us->out_bufs[idx].bytes);
                         if (qcom_iris_session_queue_output(&us->sess, idx, us->out_bufs[idx].iova, us->out_bufs[idx].bytes) == 0)
                             us->out_buf_in_hw[idx] = TRUE;
+                        else if (idx < 32U)
+                            us->out_buf_retry_mask |= (1U << idx);
                     }
                 }
                 if (us->sess.sub_state & (QcomIrisSubDrainLast | QcomIrisSubDrcLast)) {
                     if (us->is_encoder) (void)qcom_iris_encoder_resume(&us->sess);
                     else                (void)qcom_iris_decoder_resume(&us->sess);
                 }
+                us_retry_pending_outputs(us);
             }
             iris_session_release_locked(e, us);
         }
@@ -3095,7 +3134,7 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     e->rpmh_mask = 0U;
     e->has_irq_desc = FALSE;
     klog_reset(&g_IrisLog);
-    klog_str(&g_IrisLog, "=== QcomIris v2.6.1.3-uke (SM7675 Iris v3 / vpu30_2v Hardware Video Codec) ===\r\n");
+    klog_str(&g_IrisLog, "=== QcomIris v2.6.1.4-uke (SM7675 Iris v3 / vpu30_2v Hardware Video Codec) ===\r\n");
 
     e->sess_ops.context         = e;
     e->sess_ops.send            = sess_send_cb;
