@@ -42,6 +42,8 @@ int qcom_iris_mmu_prepare(struct qcom_iris_mmu *, const struct qcom_iris_mmu_mem
                           const ArmSmmu4KLiveVisibility *, unsigned output_bits);
 /* Programs and enables the disabled context bank (the caller picked it with its ASID and routes the streams afterwards). */
 int qcom_iris_mmu_program(struct qcom_iris_mmu *, const ArmSmmu4KIo *, unsigned bank, unsigned asid, unsigned poll_budget);
+/* Invalidate the already verified, quiesced context after restoring its stream routes. */
+int qcom_iris_mmu_sync_restored(struct qcom_iris_mmu *, uint64_t context_offset);
 /* Maps the segments, in order, at one fresh device range aligned to align (a power of two, at least 4 KiB). */
 int qcom_iris_mmu_map(struct qcom_iris_mmu *, const struct qcom_iris_segment *, size_t count, uint32_t align, uint32_t *iova);
 /* Same as qcom_iris_mmu_map, but with Normal Non-Cacheable (outer shareable) page attributes for coherent HFI/SFR queues. */

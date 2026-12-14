@@ -77,6 +77,15 @@ int qcom_iris_mmu_program(struct qcom_iris_mmu *m, const ArmSmmu4KIo *io, unsign
     return 0;
 }
 
+int qcom_iris_mmu_sync_restored(struct qcom_iris_mmu *m, uint64_t context_offset)
+{
+    if (!m->programmed || m->poisoned) return -EINVAL;
+    ArmSmmu4KProgramResult r;
+    m->last_status = ArmSmmu4KSyncContextTlb(&m->io, context_offset, m->context.asid, 1, m->poll_budget, &r);
+    if (m->last_status != ArmSmmu4KSuccess) m->poisoned = true;
+    return status_errno(m->last_status);
+}
+
 static size_t lower_bound(const struct qcom_iris_mmu *m, uint64_t iova)
 {
     size_t low = 0, high = m->count;

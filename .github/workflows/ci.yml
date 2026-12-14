@@ -29,6 +29,10 @@ jobs:
             tests/test_iris_power_host.c src/IrisCore.c src/IrisSession.c src/IrisSystem.c \
             src/IrisBuffers.c src/IrisHfi.c src/IrisVpu.c src/iris_vpu_buffer.c -o /tmp/test_iris_power
           /tmp/test_iris_power
+          clang-18 -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g -Wall -Wextra -Werror \
+            -Iinclude -Ikits/ArmSmmu4K tests/test_iris_resume_host.c src/IrisMmu.c src/IrisIova.c \
+            kits/ArmSmmu4K/ArmSmmu4K{,Audit,Context,Live,Program,TableMemory}.c -o /tmp/test_iris_resume
+          /tmp/test_iris_resume
           CC=clang-18 python3 tests/test_iris_output.py
       - name: Run ASan+UBSan HFI Gen2 Encoder, ICodecAPI, IYUV->NV12 & D3D11VA Tests
         run: |

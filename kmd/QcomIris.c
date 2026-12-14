@@ -1301,9 +1301,8 @@ static int iris_smmu_resume_restore(IRIS_EXT *e) {
         }
         const ArmSmmu4KIo kit = { e, (size_t)APPS_SMMU_WINDOW_BYTES, cb_kit_rd32, cb_kit_rd64, cb_kit_wr32, cb_kit_wr64, cb_kit_barrier };
         e->mmu.programmed = false;
-        if (qcom_iris_mmu_program(&e->mmu, &kit, e->smmu_cb_idx, e->smmu_asid, IRIS_SMMU_POLL_BUDGET) != 0) {
-            return -5;
-        }
+        int rc = qcom_iris_mmu_program(&e->mmu, &kit, e->smmu_cb_idx, e->smmu_asid, IRIS_SMMU_POLL_BUDGET);
+        if (rc != 0) return rc;
     }
     if (rd32(e->smmu_cb_va, 0x04U) != 0x103U) {
         wr32(e->smmu_cb_va, 0x04U, 0x103U);
@@ -1319,13 +1318,10 @@ static int iris_smmu_resume_restore(IRIS_EXT *e) {
             if (rd32(e->smmu_gr_va, smr_offset) != e->resume_smr[i]) return -5;
         }
     }
-    /* Invalidate entire context bank TLB (TLBIALL + TLBSYNC) after D0 restore. */
-    wr32(e->smmu_cb_va, 0x618U, 0U);
-    wr32(e->smmu_cb_va, 0x7F0U, 0xFFFFFFFFU);
-    for (unsigned i = 0; i < IRIS_SMMU_POLL_BUDGET; ++i) {
-        if ((rd32(e->smmu_cb_va, 0x7F4U) & 1U) == 0U) break;
-        KeStallExecutionProcessor(1U);
-    }
+    /* Keep DMA gated until TLBSYNC actually completes. A failed D0 restore is
+     * retried under core_mutex before any session is allowed to start. */
+    int rc = qcom_iris_mmu_sync_restored(&e->mmu, e->smmu_cb_off);
+    if (rc != 0) return rc;
     e->smmu_restore_pending = FALSE;
     return 0;
 }
@@ -1563,7 +1559,10 @@ static void sess_failed_cb(void *ctx, struct qcom_iris_session *s, uint32_t err)
 /* ---- Lazy Core Init ---- */
 static int iris_ensure_core_ready(IRIS_EXT *e) {
     if (!e->hw_ready || e->power_d3) return -19;
-    if (e->smmu_restore_pending && iris_smmu_resume_restore(e) != 0) return -5;
+    if (e->smmu_restore_pending) {
+        e->init_rc = iris_smmu_resume_restore(e);
+        if (e->init_rc != 0) return e->init_rc;
+    }
     if (e->core.state == QcomIrisCoreError) {
         qcom_iris_core_recover(&e->core);
     }
@@ -1818,7 +1817,7 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
     case IOCTL_IRIS_GET_INFO: {
         if (!buf || out_len < sizeof(WIN_IRIS_INFO)) { st = STATUS_BUFFER_TOO_SMALL; break; }
         iris_lock(e);
-        (void)iris_ensure_core_ready(e);
+        e->init_rc = iris_ensure_core_ready(e);
         WIN_IRIS_INFO *r = (WIN_IRIS_INFO *)buf;
         memset(r, 0, sizeof(*r));
         r->abi_version       = WIN_IRIS_ABI_VERSION;
@@ -3415,6 +3414,7 @@ static NTSTATUS IrisPower(PDEVICE_OBJECT Dev, PIRP Irp) {
                         if (e->power_d3) {
                             e->smmu_restore_pending = TRUE;
                             int rc = iris_smmu_resume_restore(e);
+                            e->init_rc = rc;
                             klog_str(&g_IrisLog, "IRIS_POWER: D0 SMMU restore=");
                             klog_hex32(&g_IrisLog, (uint32_t)rc);
                             klog_nl(&g_IrisLog); klog_flush(&g_IrisLog, g_IrisLogPath);
