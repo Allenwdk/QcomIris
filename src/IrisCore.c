@@ -232,6 +232,7 @@ void qcom_iris_core_put(struct qcom_iris_core *c)
 {
     if (c->usage) c->usage--;
     c->last_busy_ms = c->ops->now_ms(c->ops->context);
+    c->pc_retries = 0;
     if (!c->usage) c->ops->schedule_suspend(c->ops->context, QCOM_IRIS_AUTOSUSPEND_MS);
 }
 
@@ -243,7 +244,15 @@ void qcom_iris_core_autosuspend(struct qcom_iris_core *c)
     /* iris_pm_suspend: only an initialized core collapses; any other state suspends with nothing to do */
     if (c->state == QcomIrisCoreInit && c->powered) {
         const int ret = suspend(c);
-        if (ret == -EAGAIN) {c->ops->schedule_suspend(c->ops->context, QCOM_IRIS_AUTOSUSPEND_MS); return;}
+        if (ret == -EAGAIN) {
+            if (c->pc_retries < QCOM_IRIS_PC_RETRIES) {
+                ++c->pc_retries;
+                c->ops->schedule_suspend(c->ops->context, QCOM_IRIS_AUTOSUSPEND_MS << c->pc_retries);
+            } else {
+                note(c, "iris: power collapse retry limit reached");
+            }
+            return;
+        }
         if (ret) return;
     }
     c->suspended = true;
@@ -343,5 +352,8 @@ bool qcom_iris_core_thread(struct qcom_iris_core *c)
 void qcom_iris_core_recover(struct qcom_iris_core *c)
 {
     c->recoveries++;
-    if (!qcom_iris_core_deinit(c)) qcom_iris_core_init(c);
+    if (qcom_iris_core_deinit(c) || qcom_iris_core_get(c)) return;
+    /* The init wait drops the lock. Hold usage across it, just like client init. */
+    (void)qcom_iris_core_init(c);
+    qcom_iris_core_put(c);
 }

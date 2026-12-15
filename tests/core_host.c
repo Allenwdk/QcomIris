@@ -192,8 +192,29 @@ int main(void)
     assert(scheduled_recovery == (int)QCOM_IRIS_RECOVERY_MS && qcom_iris_core_send(&core, message, 64) == -EINVAL);
     trace[0] = 0;
     regs[0xa0048 / 4] = 0;
+    scheduled_suspend = -1;
     qcom_iris_core_recover(&core);
     assert(!strncmp(trace, "unload irq-off hw-off ctrl-off ctrl-on hw-on irq-on load hwmode ", 64) && core.state == QcomIrisCoreInit && inits == 2);
+    assert(!core.usage && scheduled_suspend == 1500);
+    /* No more client commands after recovery. A stuck busy indication must
+     * eventually let the worker sleep until new work or a forced D3. */
+    const int delays[] = {3000, 6000, 12000, -1};
+    for (unsigned i = 0; i < sizeof delays / sizeof delays[0]; ++i) {
+        now += scheduled_suspend;
+        scheduled_suspend = -1;
+        qcom_iris_core_autosuspend(&core);
+        assert(scheduled_suspend == delays[i] && core.powered && !core.suspended);
+    }
+    assert(!qcom_iris_core_get(&core));
+    qcom_iris_core_put(&core);
+    assert(scheduled_suspend == 1500 && !core.pc_retries);
+    now += scheduled_suspend;
+    pc_ready = true;
+    qcom_iris_core_autosuspend(&core);
+    assert(core.suspended && !core.powered && !irq_enabled);
+    assert(!qcom_iris_core_get(&core));
+    qcom_iris_core_put(&core);
+    pc_ready = false;
     qcom_iris_core_remove_session(&core, &session);
 
     /* A failed PAS shutdown leaves the clocks and firmware-owned queues intact. */

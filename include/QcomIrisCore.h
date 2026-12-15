@@ -19,6 +19,7 @@ extern "C" {
 #endif
 #define QCOM_IRIS_RESPONSE_TIMEOUT_MS 1000u                  /* HW_RESPONSE_TIMEOUT_VALUE */
 #define QCOM_IRIS_AUTOSUSPEND_MS (QCOM_IRIS_RESPONSE_TIMEOUT_MS + 500u)   /* AUTOSUSPEND_DELAY_VALUE */
+#define QCOM_IRIS_PC_RETRIES 3u
 #define QCOM_IRIS_RECOVERY_MS 10u                            /* the system error handler's delay */
 enum {QcomIrisMaxSessions = 16};
 enum qcom_iris_core_state {QcomIrisCoreDeinit = 1, QcomIrisCoreInit, QcomIrisCoreError};
@@ -62,6 +63,7 @@ struct qcom_iris_core {
     bool firmware_loaded;
     bool powered, suspended;
     unsigned usage;                   /* runtime PM usage count */
+    unsigned pc_retries;              /* bounded per idle interval */
     uint64_t last_busy_ms;
     uint32_t intr_status;
     uint32_t header_id, packet_id;
@@ -84,7 +86,7 @@ int qcom_iris_core_deinit(struct qcom_iris_core *);
 /* pm_runtime_resume_and_get / pm_runtime_put_autosuspend: a get resumes a suspended core. */
 int qcom_iris_core_get(struct qcom_iris_core *);
 void qcom_iris_core_put(struct qcom_iris_core *);
-/* The autosuspend timer: suspends when unused and idle for QCOM_IRIS_AUTOSUSPEND_MS, else schedules itself again. */
+/* A busy firmware gets bounded retries. New work starts a fresh idle interval. */
 void qcom_iris_core_autosuspend(struct qcom_iris_core *);
 /* iris_hfi_queue_cmd_write (the session's send). */
 int qcom_iris_core_send(struct qcom_iris_core *, const void *message, uint32_t size);
