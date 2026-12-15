@@ -41,6 +41,9 @@ jobs:
           clang-18 -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g -Wall -Wextra -Werror \
             -Ikits/sm7675 tests/test_iris_clocks_host.c kits/sm7675/Sm7675VideoCc.c -o /tmp/test_iris_clocks
           /tmp/test_iris_clocks
+          clang-18 -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g -Wall -Wextra -Werror \
+            -Ikmd tests/test_iris_pofx_host.c -o /tmp/test_iris_pofx
+          /tmp/test_iris_pofx
           CC=clang-18 python3 tests/test_iris_output.py
       - name: Run ASan+UBSan HFI Gen2 Encoder, ICodecAPI, IYUV->NV12 & D3D11VA Tests
         run: |

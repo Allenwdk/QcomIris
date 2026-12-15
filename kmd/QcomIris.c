@@ -91,7 +91,6 @@ typedef NTSTATUS (*PDRIVER_NOTIFICATION_CALLBACK_ROUTINE)(PVOID NotificationStru
 #define IRIS_EVENT_CAT_DEVICE_INTERFACE_CHANGE 2U
 #define IRIS_PNPNOTIFY_INCLUDE_EXISTING        0x00000001U
 #define IRIS_WORK_QUEUE_DELAYED                1U
-#define IRIS_NOTIFICATION_EVENT                0U
 DLLIMPORT NTSTATUS     NTAPI IoRegisterPlugPlayNotification(
     ULONG EventCategory, ULONG EventCategoryFlags, PVOID EventCategoryData,
     PDRIVER_OBJECT DriverObject, PDRIVER_NOTIFICATION_CALLBACK_ROUTINE CallbackRoutine,
@@ -102,6 +101,7 @@ DLLIMPORT VOID         NTAPI IoFreeWorkItem(PIO_WORKITEM IoWorkItem);
 DLLIMPORT VOID         NTAPI IoQueueWorkItem(PIO_WORKITEM IoWorkItem, PIO_WORKITEM_ROUTINE WorkerRoutine,
                                              ULONG QueueType, PVOID Context);
 DLLIMPORT VOID         NTAPI KeClearEvent(PKEVENT Event);
+DLLIMPORT NTSTATUS     NTAPI ZwWaitForSingleObject(HANDLE Object, BOOLEAN Alertable, PLARGE_INTEGER Timeout);
 
 /* WDM Power Policy Owner (PPO) S-IRP -> D-IRP declarations (exported by ntoskrnl.exe) */
 #define IRIS_POWER_SYSTEM_UNSPECIFIED        0U
@@ -134,6 +134,8 @@ DLLIMPORT NTSTATUS         NTAPI PoRequestPowerIrp(PDEVICE_OBJECT DeviceObject,
 DLLIMPORT IRIS_POWER_STATE NTAPI PoSetPowerState(PDEVICE_OBJECT DeviceObject,
                                                  ULONG Type,
                                                  IRIS_POWER_STATE State);
+
+#include "iris_power.h"
 
 #define IRIS_POOL_TAG               0x53495249U /* 'IRIS' */
 #define PA_APPS_SMMU                0x15000000ULL
@@ -321,6 +323,7 @@ typedef struct _IRIS_USER_SESSION {
     BOOLEAN                   drain_last_seen;
     BOOLEAN                   out_started;
     BOOLEAN                   failed_flag;
+    BOOLEAN                   firmware_lost;
     uint32_t                  fail_hfi_err;
     struct qcom_iris_stream_info sc_info;
     struct qcom_iris_stream_info pending_sc_info;
@@ -351,7 +354,16 @@ typedef struct _IRIS_EXT {
     uint32_t           attach_log_count;
     BOOLEAN            started;
     BOOLEAN            hw_ready;
-    volatile LONG      power_d3;
+    IRIS_POWER         power;
+    PIO_WORKITEM       power_workitem;
+    LONG               power_online;
+    EX_RUNDOWN_REF     clients;
+    KEVENT             io_drained;
+    ULONG              active_io;     /* admitted D0 operations, including unlocked waits */
+    BOOLEAN            pm_ref;        /* activation retained for delayed work */
+    BOOLEAN            initializing;
+    BOOLEAN            quiescing;
+    BOOLEAN            power_d3;      /* core_mutex, independent of PoFx acknowledgements */
 
     volatile uint8_t  *vpu_va;
     volatile uint8_t  *gcc_va;
@@ -380,13 +392,13 @@ typedef struct _IRIS_EXT {
     volatile LONG      irq_pending;
     volatile LONG      irq_enabled;
     volatile LONG      vpu_mmio_on;
-    volatile LONG      recovery_armed;
-    volatile LONG      suspend_armed;
+    BOOLEAN            recovery_armed;
+    BOOLEAN            suspend_armed;
     BOOLEAN            smmu_restore_pending;
     uint64_t           recovery_due_ms;
     uint64_t           suspend_due_ms;
-    PVOID              irq_thread;
-    PVOID              pm_thread;
+    HANDLE             irq_thread;
+    HANDLE             pm_thread;
 
     BOOLEAN            has_irq_desc;
     UCHAR              irq_share;
@@ -396,10 +408,8 @@ typedef struct _IRIS_EXT {
     ULONG_PTR          irq_affinity;
     PVOID              arb_pnp_notif;
     PIO_WORKITEM       arb_workitem;
-    KEVENT             arb_work_idle;
-    BOOLEAN            arb_work_idle_init;
     volatile LONG      arb_work_queued;
-    volatile LONG      hw_init_started;
+    volatile LONG      arb_pending;
 
     struct qcom_iris_core      core;
     struct qcom_iris_core_ops  core_ops;
@@ -849,8 +859,10 @@ static int iris_dma_import_gpu_bo(IRIS_EXT *e, uint32_t gem_handle, uint32_t min
 
 static void iris_dma_free(IRIS_EXT *e, IRIS_DMA_BUF *b) {
     if (!b || (!b->va && !b->external_gpu)) return;
-    if (b->mapped) {
-        if (qcom_iris_mmu_unmap(&e->mmu, b->iova, b->bytes) != 0) {
+    /* PnP teardown revokes both SID routes before freeing the entire domain.
+     * A live grant still requires a successful unmap and TLB invalidation. */
+    if (b->mapped && e->smmu_acquired) {
+        if (e->smmu_restore_pending || qcom_iris_mmu_unmap(&e->mmu, b->iova, b->bytes) != 0) {
             /* Keep buffer pinned if unmap failed so VPU cannot fault on freed RAM */
             memset(b, 0, sizeof(*b));
             return;
@@ -1054,7 +1066,9 @@ static int cb_load_firmware(void *ctx) {
 }
 
 static int cb_unload_firmware(void *ctx) {
-    IRIS_SCM_RET r = iris_scm((IRIS_EXT *)ctx, QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID, 0, 0, 0, FALSE);
+    IRIS_EXT *e = ctx;
+    if (!e->cc_state.hardware_on || !__atomic_load_n(&e->vpu_mmio_on, __ATOMIC_ACQUIRE)) return -5;
+    IRIS_SCM_RET r = iris_scm(e, QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID, 0, 0, 0, FALSE);
     return (r.x0 == 0 && r.x1 == 0) ? 0 : -5;
 }
 static int cb_set_remote_state(void *ctx, bool resume) {
@@ -1094,6 +1108,7 @@ static BOOLEAN iris_mmio_gate_off_sync(PVOID ctx) {
 static void iris_mmio_gate_off(IRIS_EXT *e) {
     if (e->irq_obj) (void)KeSynchronizeExecution(e->irq_obj, iris_mmio_gate_off_sync, e);
     else            (void)iris_mmio_gate_off_sync(e);
+    __atomic_store_n(&e->irq_pending, 0, __ATOMIC_RELEASE);
 }
 
 static int cb_power_on_ctrl(void *ctx) {
@@ -1221,7 +1236,11 @@ static void cb_disable_irq(void *ctx) {
 
 static bool cb_wait_init(void *ctx, unsigned ms) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
-    if (e->init_signalled) { e->init_signalled = FALSE; return true; }
+    if (e->init_signalled) {
+        e->init_signalled = FALSE;
+        KeClearEvent(&e->init_evt);
+        return true;
+    }
     iris_unlock(e);
     LARGE_INTEGER to; to.QuadPart = -(LONGLONG)ms * 10000LL;
     (void)KeWaitForSingleObject(&e->init_evt, Executive, KernelMode, FALSE, &to);
@@ -1237,14 +1256,14 @@ static void cb_signal_init(void *ctx) {
 }
 static void cb_schedule_recovery(void *ctx, unsigned ms) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
-    __atomic_store_n(&e->recovery_due_ms, now_ms_host() + (uint64_t)ms, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->recovery_armed, 1, __ATOMIC_RELEASE);
+    e->recovery_due_ms = now_ms_host() + ms;
+    e->recovery_armed = TRUE;
     KeSetEvent(&e->pm_evt, IO_NO_INCREMENT, FALSE);
 }
 static void cb_schedule_suspend(void *ctx, unsigned ms) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
-    __atomic_store_n(&e->suspend_due_ms, now_ms_host() + (uint64_t)ms, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->suspend_armed, 1, __ATOMIC_RELEASE);
+    e->suspend_due_ms = now_ms_host() + ms;
+    e->suspend_armed = TRUE;
     KeSetEvent(&e->pm_evt, IO_NO_INCREMENT, FALSE);
 }
 static uint64_t cb_now_ms(void *ctx) { (void)ctx; return now_ms_host(); }
@@ -1287,9 +1306,9 @@ static VOID IrisIrqWorker(PVOID Ctx) {
     while (!__atomic_load_n(&e->stop_req, __ATOMIC_ACQUIRE)) {
         (void)KeWaitForSingleObject(&e->irq_evt, Executive, KernelMode, FALSE, NULL);
         if (__atomic_load_n(&e->stop_req, __ATOMIC_ACQUIRE)) break;
-        if (!__atomic_exchange_n(&e->irq_pending, 0, __ATOMIC_ACQ_REL)) continue;
         iris_lock(e);
-        if (e->power_d3) {
+        if (!__atomic_exchange_n(&e->irq_pending, 0, __ATOMIC_ACQ_REL) ||
+            e->power_d3 || !e->core.powered || !__atomic_load_n(&e->vpu_mmio_on, __ATOMIC_ACQUIRE)) {
             iris_unlock(e);
             continue;
         }
@@ -1306,7 +1325,7 @@ static VOID IrisIrqWorker(PVOID Ctx) {
                 KeSetEvent(&us->ev_frame, IO_NO_INCREMENT, FALSE);
             }
         }
-        if (reenable && e->core.powered && !__atomic_load_n(&e->power_d3, __ATOMIC_ACQUIRE)) {
+        if (reenable && e->core.powered && !e->power_d3) {
             iris_irq_unmask_hw(e);
         }
         iris_unlock(e);
@@ -1373,60 +1392,112 @@ static int iris_smmu_resume_restore(IRIS_EXT *e) {
     return 0;
 }
 
+static void iris_enter_d3(IRIS_EXT *e, BOOLEAN runtime);
+static void iris_fail_sessions(IRIS_EXT *e);
+static VOID IrisArbDeferredInitWork(PDEVICE_OBJECT device, PVOID context);
+
+static void iris_recover(IRIS_EXT *e) {
+    e->initializing = TRUE;
+    e->recovery_armed = FALSE;
+    iris_fail_sessions(e);
+    qcom_iris_core_recover(&e->core);
+    /* A watchdog during re-init must not create a second recovery loop. */
+    e->recovery_armed = FALSE;
+    e->initializing = FALSE;
+    iris_log_status(e->log, "IRIS_PM: recovered state=", (uint32_t)e->core.state);
+}
+
+static BOOLEAN iris_has_sessions(IRIS_EXT *e) {
+    for (unsigned i = 0; i < MAX_SESSIONS; ++i) {
+        if (e->sessions[i] && !e->sessions[i]->failed_flag) return TRUE;
+    }
+    return FALSE;
+}
+
+/* Called under core_mutex. Retain the activation across each busy retry
+ * and never report F1 with a live, unquiesced firmware. */
+static BOOLEAN iris_pm_idle(IRIS_EXT *e) {
+    if (e->active_io || !e->pm_ref || e->power_d3) return FALSE;
+    if (e->hw_ready) {
+        BOOLEAN retain = iris_has_sessions(e) && e->core.state == QcomIrisCoreInit;
+        if (retain) {
+            qcom_iris_core_autosuspend(&e->core);
+            if (e->suspend_armed || e->core.usage) return FALSE;
+            /* No successful collapse and no retry left. Resolve a stalled
+             * firmware with the same fail-safe shutdown used for DFx. */
+            retain = e->core.suspended;
+        }
+        if (!retain) {
+            iris_fail_sessions(e);
+            if (qcom_iris_core_deinit(&e->core)) {
+                iris_log_text(e->log, "IRIS_PM: idle shutdown failed");
+                return FALSE;
+            }
+        }
+        if (!iris_set_rpmh(e, FALSE)) iris_log_text(e->log, "IRIS_PM: pending votes at idle");
+    }
+    e->pm_ref = FALSE;
+    e->recovery_armed = FALSE;
+    return TRUE;
+}
+
 static VOID IrisPmWorker(PVOID Ctx) {
-    IRIS_EXT *e = (IRIS_EXT *)Ctx;
+    IRIS_EXT *e = Ctx;
     while (!__atomic_load_n(&e->stop_req, __ATOMIC_ACQUIRE)) {
+        IRIS_POWER_REQUEST request;
+        if (iris_power_pop(&e->power, &request)) {
+            NTSTATUS st = iris_power_issue(&e->power, &request);
+            if (!NT_SUCCESS(st)) {
+                iris_log_status(e->log, "IRIS_PM: D-IRP failed=", (uint32_t)st);
+                if (request.kind == IrisDirectedDown) iris_enter_d3(e, FALSE);
+            }
+            iris_power_finish(&e->power, &request, st);
+            continue;
+        }
         iris_lock(e);
         if (__atomic_load_n(&e->stop_req, __ATOMIC_ACQUIRE)) {
             iris_unlock(e);
             break;
         }
+        /* Preserve timer ownership if an S-IRP fails before reaching D3. */
+        if (iris_power_blocked(&e->power)) {
+            iris_unlock(e);
+            (void)KeWaitForSingleObject(&e->pm_evt, Executive, KernelMode, FALSE, NULL);
+            continue;
+        }
+        /* Consume interface arrivals only in S0. Activation runs elsewhere
+         * because this thread must service its PowerRequired callback. */
+        if (!e->hw_ready && !__atomic_load_n(&e->arb_work_queued, __ATOMIC_ACQUIRE) &&
+            __atomic_exchange_n(&e->arb_pending, 0, __ATOMIC_ACQ_REL) &&
+            ExAcquireRundownProtection(&e->clients)) {
+            __atomic_store_n(&e->arb_work_queued, 1, __ATOMIC_RELEASE);
+            IoQueueWorkItem(e->arb_workitem, IrisArbDeferredInitWork, IRIS_WORK_QUEUE_DELAYED, e);
+        }
         uint64_t now = now_ms_host();
-        LONG rec_armed = e->recovery_armed;
-        LONG sus_armed = e->suspend_armed;
-        uint64_t rec_due = e->recovery_due_ms;
-        uint64_t sus_due = e->suspend_due_ms;
-
-        if (rec_armed && now >= rec_due) {
-            e->recovery_armed = 0;
-            if (e->started && e->hw_ready && !e->power_d3 && e->core.state == QcomIrisCoreError) {
-                qcom_iris_core_recover(&e->core);
-                KIRQL log_irql;
-                WINSHENG_KLOG *line = iris_log_begin(e->log, &log_irql);
-                klog_str(line, "IRIS_PM: core recovery completed state=");
-                klog_u32(line, (uint32_t)e->core.state);
-                klog_str(line, " recoveries=");
-                klog_u32(line, (uint32_t)e->core.recoveries);
-                iris_log_end(e->log, log_irql);
-            }
+        if (e->recovery_armed && now >= e->recovery_due_ms) {
+            e->recovery_armed = FALSE;
+            if (e->pm_ref && !e->active_io && !e->power_d3 &&
+                e->core.state == QcomIrisCoreError) iris_recover(e);
             iris_unlock(e);
             continue;
         }
-        if (sus_armed && now >= sus_due) {
-            e->suspend_armed = 0;
-            if (e->started && e->hw_ready && !e->power_d3 && e->core.state == QcomIrisCoreInit) {
-                qcom_iris_core_autosuspend(&e->core);
-                if (e->core.suspended && !e->core.powered && !iris_set_rpmh(e, FALSE)) {
-                    cb_schedule_suspend(e, QCOM_IRIS_AUTOSUSPEND_MS);
-                }
-            }
+        if (e->suspend_armed && now >= e->suspend_due_ms) {
+            e->suspend_armed = FALSE;
+            BOOLEAN idle = iris_pm_idle(e);
             iris_unlock(e);
+            if (idle) PoFxIdleComponent(e->power.handle, 0, 0);
             continue;
         }
-
-        PLARGE_INTEGER pto = NULL;
+        PLARGE_INTEGER timeout = NULL;
         LARGE_INTEGER to;
-        uint64_t next_due = 0ULL;
-        if (rec_armed) next_due = rec_due;
-        if (sus_armed && (next_due == 0ULL || sus_due < next_due)) next_due = sus_due;
-        if (next_due != 0ULL) {
-            uint64_t wait_ms = (next_due > now) ? (next_due - now) : 1ULL;
-            if (wait_ms > 60000ULL) wait_ms = 60000ULL;
-            to.QuadPart = -(LONGLONG)wait_ms * 10000LL;
-            pto = &to;
+        if (e->recovery_armed || e->suspend_armed) {
+            uint64_t due = e->recovery_armed ? e->recovery_due_ms : e->suspend_due_ms;
+            if (e->suspend_armed && e->suspend_due_ms < due) due = e->suspend_due_ms;
+            to.QuadPart = -(LONGLONG)(due - now) * 10000LL;
+            timeout = &to;
         }
         iris_unlock(e);
-        (void)KeWaitForSingleObject(&e->pm_evt, Executive, KernelMode, FALSE, pto);
+        (void)KeWaitForSingleObject(&e->pm_evt, Executive, KernelMode, FALSE, timeout);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -1448,7 +1519,9 @@ static void iris_session_release_locked(IRIS_EXT *e, IRIS_USER_SESSION *us) {
     }
 }
 static int sess_send_cb(void *ctx, const void *msg, uint32_t sz) {
-    return qcom_iris_core_send(&((IRIS_EXT *)ctx)->core, msg, sz);
+    IRIS_EXT *e = ctx;
+    if (e->power_d3 || e->smmu_restore_pending) return -19;
+    return qcom_iris_core_send(&e->core, msg, sz);
 }
 static int sess_alloc_cb(void *ctx, uint32_t bytes, uint64_t *dev_addr, void **handle) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
@@ -1607,18 +1680,22 @@ static void sess_failed_cb(void *ctx, struct qcom_iris_session *s, uint32_t err)
 
 /* ---- Lazy Core Init ---- */
 static int iris_ensure_core_ready(IRIS_EXT *e) {
-    if (!e->hw_ready || e->power_d3) return -19;
+    if (!e->hw_ready || e->power_d3 || iris_power_blocked(&e->power)) return -19;
+    if (e->initializing) return -16;
     if (e->smmu_restore_pending) {
         e->init_rc = iris_smmu_resume_restore(e);
         if (e->init_rc != 0) return e->init_rc;
     }
     if (e->core.state == QcomIrisCoreError) {
-        qcom_iris_core_recover(&e->core);
+        if (e->active_io > 1) return -16;
+        iris_recover(e);
     }
     if (e->core.state == QcomIrisCoreInit) return 0;
     int rc = qcom_iris_core_get(&e->core);
     if (rc == 0) {
+        e->initializing = TRUE;
         rc = qcom_iris_core_init(&e->core);
+        e->initializing = FALSE;
         qcom_iris_core_put(&e->core);
     }
     e->init_rc = rc;
@@ -1641,6 +1718,8 @@ static void iris_destroy_session(IRIS_EXT *e, uint32_t idx) {
     e->sessions[idx] = NULL;
     KeSetEvent(&us->ev_resp, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&us->ev_frame, IO_NO_INCREMENT, FALSE);
+    /* A forced D3 destroyed the firmware session. Close only host buffers. */
+    if (us->firmware_lost) us->sess.state = QcomIrisDeinit;
     if (us->sess.state == QcomIrisStreaming || us->sess.state == QcomIrisInputStreaming)
         (void)qcom_iris_session_stop(&us->sess, true);
     if (us->sess.state == QcomIrisStreaming || us->sess.state == QcomIrisOutputStreaming)
@@ -1813,41 +1892,110 @@ static int iris_pack_yuv_to_dma(uint8_t *dst, uint32_t dst_cap, uint32_t dst_str
 }
 
 /* ---- IOCTL Dispatch ---- */
-static NTSTATUS IrisCreateClose(PDEVICE_OBJECT Dev, PIRP Irp) {
-    IRIS_EXT *e = (IRIS_EXT *)Dev->DeviceExtension;
-    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
-    PIRIS_FILE_OBJECT fo = (PIRIS_FILE_OBJECT)sl->FileObject;
-    if (e->started && e->hw_ready) {
-        iris_lock(e);
-        if (sl->MajorFunction == IRP_MJ_CREATE) {
-            if (fo) fo->FsContext = (PVOID)fo;
-            e->open_handles++;
-        } else if (sl->MajorFunction == IRP_MJ_CLEANUP) {
-            PVOID owner = fo ? fo->FsContext : NULL;
-            if (owner) {
-                for (uint32_t i = 0; i < MAX_SESSIONS; i++) {
-                    if (e->sessions[i] && e->sessions[i]->owner_ctx == owner) {
-                        iris_destroy_session(e, i);
-                    }
-                }
-                fo->FsContext = NULL;
-            }
-        } else if (sl->MajorFunction == IRP_MJ_CLOSE) {
-            if (e->open_handles > 0U) e->open_handles--;
-            if (e->open_handles == 0U) {
-                for (uint32_t i = 0; i < MAX_SESSIONS; i++) iris_destroy_session(e, i);
-                if (e->core.state != QcomIrisCoreDeinit) {
-                    qcom_iris_core_deinit(&e->core);
-                    iris_log_text(e->log, "IRIS_CORE_DEINIT: idle power-off ok");
-                }
-            }
-        }
-        iris_unlock(e);
+/* clients pins both the registration and the mapped resources. Never wait
+ * for a PoFx activation under core_mutex: the D0 IRP needs that lock. D3
+ * drains only admitted clients, never a client still waiting for D0. */
+static BOOLEAN iris_client_acquire(IRIS_EXT *e) {
+    iris_lock(e);
+    BOOLEAN acquired = e->started && ExAcquireRundownProtection(&e->clients);
+    iris_unlock(e);
+    return acquired;
+}
+
+/* A handle can disappear while the stack is directed off. Retire its
+ * mappings only after a successful TLB sync. A live firmware CLOSE needs
+ * an admitted client, never the D0 power completion thread. */
+static void iris_reap_sessions(IRIS_EXT *e, BOOLEAN host_only) {
+    for (unsigned i = 0; i < MAX_SESSIONS; ++i) {
+        IRIS_USER_SESSION *us = e->sessions[i];
+        if (us && !us->owner_ctx && (us->firmware_lost || !host_only)) iris_destroy_session(e, i);
     }
-    Irp->IoStatus.Status = STATUS_SUCCESS;
+}
+
+enum iris_io_kind { IrisClientIo, IrisDiagnostics, IrisDeferredInit };
+
+static BOOLEAN iris_io_begin(IRIS_EXT *e, enum iris_io_kind kind) {
+    if (iris_power_blocked(&e->power)) return FALSE;
+    PoFxActivateComponent(e->power.handle, 0, PO_FX_FLAG_BLOCKING);
+    iris_lock(e);
+    BOOLEAN ready = !iris_power_blocked(&e->power) && !e->power_d3 && !e->quiescing && (kind == IrisDeferredInit || e->hw_ready);
+    if (ready && e->smmu_restore_pending && kind != IrisDiagnostics) {
+        e->init_rc = iris_smmu_resume_restore(e);
+        ready = e->init_rc == 0;
+    }
+    if (ready) {
+        if (!e->active_io++) KeClearEvent(&e->io_drained);
+        if (!e->smmu_restore_pending) iris_reap_sessions(e, FALSE);
+    }
+    iris_unlock(e);
+    if (!ready) PoFxIdleComponent(e->power.handle, 0, 0);
+    return ready;
+}
+
+static void iris_io_end(IRIS_EXT *e) {
+    iris_lock(e);
+    /* Transfer one activation to the worker across the idle delay. This
+     * covers interrupts and recovery even after the caller has returned. */
+    BOOLEAN release = e->pm_ref;
+    e->pm_ref = TRUE;
+    if (!--e->active_io) {
+        if (e->core.state == QcomIrisCoreError && !e->recovery_armed && e->open_handles)
+            cb_schedule_recovery(e, QCOM_IRIS_RECOVERY_MS);
+        cb_schedule_suspend(e, e->open_handles ? QCOM_IRIS_AUTOSUSPEND_MS : 0);
+        KeSetEvent(&e->io_drained, IO_NO_INCREMENT, FALSE);
+    }
+    iris_unlock(e);
+    if (release) PoFxIdleComponent(e->power.handle, 0, 0);
+}
+
+static NTSTATUS IrisCreateClose(PDEVICE_OBJECT Dev, PIRP Irp) {
+    IRIS_EXT *e = Dev->DeviceExtension;
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    PIRIS_FILE_OBJECT fo = sl->FileObject;
+    BOOLEAN create = sl->MajorFunction == IRP_MJ_CREATE;
+    NTSTATUS status = create ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+    if (iris_client_acquire(e)) {
+        if (create) {
+            if (fo && iris_io_begin(e, IrisClientIo)) {
+                iris_lock(e);
+                fo->FsContext = fo;
+                ++e->open_handles;
+                iris_unlock(e);
+                iris_io_end(e);
+                status = STATUS_SUCCESS;
+            }
+        } else if (sl->MajorFunction == IRP_MJ_CLEANUP && fo && fo->FsContext) {
+            /* An empty handle can close in D3 without waking the device. */
+            iris_lock(e);
+            BOOLEAN owned = FALSE;
+            for (unsigned i = 0; i < MAX_SESSIONS; ++i)
+                if (e->sessions[i] && e->sessions[i]->owner_ctx == fo) owned = TRUE;
+            iris_unlock(e);
+            if (owned) {
+                BOOLEAN active = iris_io_begin(e, IrisClientIo);
+                iris_lock(e);
+                for (unsigned i = 0; i < MAX_SESSIONS; ++i) {
+                    IRIS_USER_SESSION *us = e->sessions[i];
+                    if (!us || us->owner_ctx != fo) continue;
+                    if (active) iris_destroy_session(e, i);
+                    else us->owner_ctx = NULL; /* reap after D0, never unmap in D3 */
+                }
+                iris_unlock(e);
+                if (active) iris_io_end(e);
+            }
+        } else if (sl->MajorFunction == IRP_MJ_CLOSE && fo && fo->FsContext) {
+            iris_lock(e);
+            fo->FsContext = NULL;
+            if (e->open_handles && !--e->open_handles && e->pm_ref && !e->active_io)
+                cb_schedule_suspend(e, 0);
+            iris_unlock(e);
+        }
+        ExReleaseRundownProtection(&e->clients);
+    }
+    Irp->IoStatus.Status = status;
     Irp->IoStatus.Information = 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return STATUS_SUCCESS;
+    return status;
 }
 
 static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
@@ -1860,7 +2008,12 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
     NTSTATUS st  = STATUS_SUCCESS;
     ULONG_PTR info = 0;
 
-    if (!e->started || !e->hw_ready || e->power_d3) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !iris_client_acquire(e)) {
+        st = STATUS_DEVICE_NOT_READY;
+        goto complete;
+    }
+    if (!iris_io_begin(e, code == IOCTL_IRIS_GET_INFO ? IrisDiagnostics : IrisClientIo)) {
+        ExReleaseRundownProtection(&e->clients);
         st = STATUS_DEVICE_NOT_READY;
         goto complete;
     }
@@ -2825,6 +2978,8 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
         break;
     }
 
+    iris_io_end(e);
+    ExReleaseRundownProtection(&e->clients);
 complete:
     Irp->IoStatus.Status = st;
     Irp->IoStatus.Information = info;
@@ -2857,79 +3012,123 @@ typedef struct __attribute__((packed)) _CM_RES_LIST_MIN {
     CM_FULL_DESC_MIN List[1];
 } CM_RES_LIST_MIN;
 
-static void iris_cleanup_hw(IRIS_EXT *e) {
-    e->started = FALSE;
-    e->hw_ready = FALSE;
-    __atomic_store_n(&e->stop_req, 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->recovery_armed, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->suspend_armed, 0, __ATOMIC_RELEASE);
-    if (e->arb_pnp_notif) {
-        (void)IoUnregisterPlugPlayNotificationEx(e->arb_pnp_notif);
-        e->arb_pnp_notif = NULL;
+static void iris_release_hw(IRIS_EXT *e) {
+    if (!e->power_d3 && e->core.ops && e->core.state != QcomIrisCoreDeinit) {
+        int rc = qcom_iris_core_deinit(&e->core);
+        if (rc) iris_log_status(e->log, "IRIS_STOP: shutdown failed=", (uint32_t)rc);
     }
-    if (e->arb_work_idle_init) {
-        KeWaitForSingleObject(&e->arb_work_idle, Executive, KernelMode, FALSE, NULL);
+    if (e->irq_obj) {
+        iris_mmio_gate_off(e);
+        IO_DISCONNECT_INTERRUPT_PARAMETERS d = { CONNECT_FULLY_SPECIFIED, { e->irq_obj } };
+        IoDisconnectInterruptEx(&d);
+        e->irq_obj = NULL;
+        KeFlushQueuedDpcs();
     }
-    if (e->arb_workitem) {
-        IoFreeWorkItem(e->arb_workitem);
-        e->arb_workitem = NULL;
+    /* Detach the entire domain before releasing its buffers. If D0 failed
+     * or the device vanished, never touch the unvalidated context bank.
+     * The arbiter owns both SID routes and can revoke the grant directly. */
+    if (e->mmu.programmed && !e->smmu_restore_pending) {
+        int rc = qcom_iris_mmu_disable(&e->mmu);
+        if (rc) iris_log_status(e->log, "IRIS_STOP: disable CB failed=", (uint32_t)rc);
     }
-    __atomic_store_n(&e->arb_work_queued, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->hw_init_started, 0, __ATOMIC_RELEASE);
-    if (e->pm_thread) {
-        KeSetEvent(&e->pm_evt, IO_NO_INCREMENT, FALSE);
-        KeWaitForSingleObject(e->pm_thread, Executive, KernelMode, FALSE, NULL);
-        ObfDereferenceObject(e->pm_thread);
-        e->pm_thread = NULL;
+    if (e->smmu_acquired) {
+        NTSTATUS st = e->arb.If.SmmuRelease(e->arb.If.InterfaceHeader.Context, e->arb.ClientHandle,
+                                             e->smmu_grant.Handle, TRUE, 0);
+        if (NT_SUCCESS(st)) e->smmu_acquired = FALSE;
+        else iris_log_status(e->log, "IRIS_STOP: grant release failed=", (uint32_t)st);
     }
-    if (e->irq_thread) {
-        KeSetEvent(&e->irq_evt, IO_NO_INCREMENT, FALSE);
-        KeWaitForSingleObject(e->irq_thread, Executive, KernelMode, FALSE, NULL);
-        ObfDereferenceObject(e->irq_thread);
-        e->irq_thread = NULL;
+    for (unsigned i = 0; i < MAX_SESSIONS; ++i) {
+        if (e->sessions[i]) {
+            e->sessions[i]->firmware_lost = TRUE;
+            iris_destroy_session(e, i);
+        }
     }
-    for (uint32_t i = 0; i < MAX_SESSIONS; i++) iris_destroy_session(e, i);
     if (e->dmabuf_cb) {
         ObDereferenceObject(e->dmabuf_cb);
         e->dmabuf_cb = NULL;
     }
-    if (e->core.state != QcomIrisCoreDeinit) {
-        (void)qcom_iris_core_deinit(&e->core);
-    }
-    if (e->irq_obj) {
-        IO_DISCONNECT_INTERRUPT_PARAMETERS d = { CONNECT_FULLY_SPECIFIED, { e->irq_obj } };
-        IoDisconnectInterruptEx(&d);
-        e->irq_obj = NULL;
-    }
     iris_dma_free(e, &e->fw_mmap_buf);
     iris_dma_free(e, &e->uc_buf);
-    if (e->mmu.programmed) {
-        for (unsigned i = 0; i < 3U; i++) {
-            (void)qcom_iris_mmu_unmap(&e->mmu, kCliffsDeviceRegions[i].iova, 4096U);
-        }
-        (void)qcom_iris_mmu_disable(&e->mmu);
-    }
     qcom_iris_mmu_free(&e->mmu);
     (void)iris_set_rpmh(e, FALSE);
-    if (e->smmu_acquired && e->arb.Connected && e->arb.If.SmmuRelease) {
-        (void)e->arb.If.SmmuRelease(e->arb.If.InterfaceHeader.Context, e->arb.ClientHandle,
-                                    e->smmu_grant.Handle, TRUE, 0ULL);
-        e->smmu_acquired = FALSE;
-    }
     UkeArbBridgeDisconnect(&e->arb, TRUE);
-    for (uint32_t i = 0; i < e->tbl_count; i++) {
+    /* Never recycle tables still reachable through a failed revocation. */
+    for (uint32_t i = 0; !e->smmu_acquired && i < e->tbl_count; i++) {
         if (e->tbl_pages[i].va) MmFreeContiguousMemorySpecifyCache((PVOID)e->tbl_pages[i].va, 4096U, MmCached);
     }
     e->tbl_count = 0;
+    e->smmu_acquired = FALSE;
     if (e->vpu_va)     { MmUnmapIoSpace((PVOID)e->vpu_va, QCOM_IRIS_SIZE); e->vpu_va = NULL; }
     if (e->gcc_va)     { MmUnmapIoSpace((PVOID)e->gcc_va, SZ_GCC_VIDEO_PAGE); e->gcc_va = NULL; }
     if (e->videocc_va) { MmUnmapIoSpace((PVOID)e->videocc_va, SM7675_VIDEO_CC_SIZE); e->videocc_va = NULL; }
     if (e->smmu_cb_va) { MmUnmapIoSpace((PVOID)e->smmu_cb_va, APPS_SMMU_CB_BYTES); e->smmu_cb_va = NULL; }
     if (e->smmu_gr_va) { MmUnmapIoSpace((PVOID)e->smmu_gr_va, APPS_SMMU_GR_BYTES); e->smmu_gr_va = NULL; }
+    memset(&e->core, 0, sizeof e->core);
+    memset(&e->cc_state, 0, sizeof e->cc_state);
+    memset(&e->mmu, 0, sizeof e->mmu);
+    e->hw_ready = FALSE;
+}
+
+static void iris_join_thread(HANDLE *thread, PKEVENT wake) {
+    if (!*thread) return;
+    KeSetEvent(wake, IO_NO_INCREMENT, FALSE);
+    (void)ZwWaitForSingleObject(*thread, FALSE, NULL);
+    ZwClose(*thread);
+    *thread = NULL;
+}
+
+static void iris_cleanup_hw(IRIS_EXT *e, BOOLEAN surprise) {
+    /* Drain activation callers and all D-IRP completions while both threads
+     * can still service them. No callback may wait for core_mutex here. */
+    iris_lock(e);
+    e->started = FALSE;
+    /* On a normal stop, obtain D0 before tearing down suspended firmware
+     * or releasing DMA mappings. Do not wake a directed-off device. */
+    BOOLEAN activate = !surprise && e->power.handle && e->hw_ready && !iris_power_blocked(&e->power);
+    iris_unlock(e);
+    if (activate) PoFxActivateComponent(e->power.handle, 0, PO_FX_FLAG_BLOCKING);
+    __atomic_fetch_or(&e->power.blocked, IrisStopping, __ATOMIC_ACQ_REL);
+    if (e->arb_pnp_notif) {
+        (void)IoUnregisterPlugPlayNotificationEx(e->arb_pnp_notif);
+        e->arb_pnp_notif = NULL;
+    }
+    if (e->power.handle) {
+        ExWaitForRundownProtectionRelease(&e->clients);
+        ExWaitForRundownProtectionRelease(&e->power.requests);
+        __atomic_store_n(&e->power_online, 0, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&e->stop_req, 1, __ATOMIC_RELEASE);
+    iris_join_thread(&e->pm_thread, &e->pm_evt);
+    iris_join_thread(&e->irq_thread, &e->irq_evt);
+    if (e->power_workitem) {
+        IoFreeWorkItem(e->power_workitem);
+        e->power_workitem = NULL;
+    }
+    if (e->arb_workitem) {
+        IoFreeWorkItem(e->arb_workitem);
+        e->arb_workitem = NULL;
+    }
+    if (surprise) {
+        /* The bus may already have removed the register aperture. */
+        __atomic_store_n(&e->irq_enabled, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&e->vpu_mmio_on, 0, __ATOMIC_RELEASE);
+        e->power_d3 = TRUE;
+        e->smmu_restore_pending = TRUE;
+    }
+    iris_release_hw(e);
+    if (e->power.handle) {
+        if (e->pm_ref) PoFxIdleComponent(e->power.handle, 0, 0);
+        if (activate) PoFxIdleComponent(e->power.handle, 0, 0);
+        e->pm_ref = FALSE;
+        PoFxUnregisterDevice(e->power.handle);
+        e->power.handle = NULL;
+    }
 }
 
 static NTSTATUS IrisCompleteHwInit(IRIS_EXT *e) {
     NTSTATUS fail_st = STATUS_UNSUCCESSFUL;
+
+    if (!e->arb.If.SmmuBindExtraSid || !e->arb.If.SmmuRelease) return STATUS_NOT_SUPPORTED;
 
     PHYSICAL_ADDRESS pa;
     pa.QuadPart = (LONGLONG)QCOM_IRIS_BASE;        e->vpu_va     = (volatile uint8_t *)MmMapIoSpace(pa, QCOM_IRIS_SIZE, MmNonCached);
@@ -3088,24 +3287,11 @@ static NTSTATUS IrisCompleteHwInit(IRIS_EXT *e) {
         goto fail;
     }
 
-    HANDLE th = NULL;
-    NTSTATUS th_st = PsCreateSystemThread(&th, 0x001F03FFU, NULL, NULL, NULL, IrisIrqWorker, e);
+    NTSTATUS th_st = PsCreateSystemThread(&e->irq_thread, 0x00100000U, NULL, NULL, NULL, IrisIrqWorker, e);
     if (!NT_SUCCESS(th_st)) {
         fail_st = th_st;
         goto fail;
     }
-    (void)ObReferenceObjectByHandle(th, 0x00100000U, NULL, KernelMode, &e->irq_thread, NULL);
-    ZwClose(th);
-
-    HANDLE pm_th = NULL;
-    th_st = PsCreateSystemThread(&pm_th, 0x001F03FFU, NULL, NULL, NULL, IrisPmWorker, e);
-    if (!NT_SUCCESS(th_st)) {
-        fail_st = th_st;
-        goto fail;
-    }
-    (void)ObReferenceObjectByHandle(pm_th, 0x00100000U, NULL, KernelMode, &e->pm_thread, NULL);
-    ZwClose(pm_th);
-
     e->hw_ready = TRUE;
 
     {
@@ -3125,42 +3311,27 @@ fail:
 
 static VOID IrisArbDeferredInitWork(PDEVICE_OBJECT DeviceObject, PVOID Context) {
     (void)DeviceObject;
-    IRIS_EXT *e = (IRIS_EXT *)Context;
-    if (!__atomic_load_n(&e->stop_req, __ATOMIC_ACQUIRE) && !e->hw_ready) {
-        if (__atomic_exchange_n(&e->hw_init_started, 1, __ATOMIC_ACQ_REL) == 0) {
-            NTSTATUS arb_st = UkeArbBridgeConnect(&e->arb, 0U);
-            if (NT_SUCCESS(arb_st)) {
-                {
-                    KIRQL log_irql;
-                    WINSHENG_KLOG *line = iris_log_begin(e->log, &log_irql);
-                    klog_str(line, "IRIS_ARB_DEFER_CONNECT: st=0x00000000 ch=");
-                    klog_u32(line, e->arb.ClientHandle);
-                    iris_log_end(e->log, log_irql);
-                }
-                NTSTATUS hw_st = IrisCompleteHwInit(e);
-                if (!NT_SUCCESS(hw_st)) {
-                    UkeArbBridgeDisconnect(&e->arb, TRUE);
-                    __atomic_store_n(&e->hw_init_started, 0, __ATOMIC_RELEASE);
-                }
-            } else {
-                __atomic_store_n(&e->hw_init_started, 0, __ATOMIC_RELEASE);
-            }
-        }
+    IRIS_EXT *e = Context;
+    if (iris_io_begin(e, IrisDeferredInit)) {
+        iris_lock(e);
+        NTSTATUS st = UkeArbBridgeConnect(&e->arb, 0U);
+        iris_log_status(e->log, "IRIS_ARB_DEFER_CONNECT: st=", (uint32_t)st);
+        if (NT_SUCCESS(st) && !NT_SUCCESS(IrisCompleteHwInit(e))) iris_release_hw(e);
+        iris_unlock(e);
+        iris_io_end(e);
+    } else if (iris_power_blocked(&e->power)) {
+        __atomic_store_n(&e->arb_pending, 1, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&e->arb_work_queued, 0, __ATOMIC_RELEASE);
-    KeSetEvent(&e->arb_work_idle, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&e->pm_evt, IO_NO_INCREMENT, FALSE);
+    ExReleaseRundownProtection(&e->clients);
 }
 
 static NTSTATUS IrisArbPnpNotify(PVOID NotificationStructure, PVOID Context) {
     (void)NotificationStructure;
-    IRIS_EXT *e = (IRIS_EXT *)Context;
-    if (!e || __atomic_load_n(&e->stop_req, __ATOMIC_ACQUIRE) || e->hw_ready || !e->arb_workitem) {
-        return STATUS_SUCCESS;
-    }
-    if (__atomic_exchange_n(&e->arb_work_queued, 1, __ATOMIC_ACQ_REL) == 0) {
-        KeClearEvent(&e->arb_work_idle);
-        IoQueueWorkItem(e->arb_workitem, IrisArbDeferredInitWork, IRIS_WORK_QUEUE_DELAYED, e);
-    }
+    IRIS_EXT *e = Context;
+    __atomic_store_n(&e->arb_pending, 1, __ATOMIC_RELEASE);
+    KeSetEvent(&e->pm_evt, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -3168,12 +3339,13 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     __atomic_store_n(&e->stop_req, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&e->irq_pending, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&e->irq_enabled, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->recovery_armed, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->suspend_armed, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->power_d3, 0, __ATOMIC_RELEASE);
+    e->recovery_armed = FALSE;
+    e->suspend_armed = FALSE;
+    e->power_d3 = FALSE;
     __atomic_store_n(&e->arb_work_queued, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&e->hw_init_started, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->arb_pending, 0, __ATOMIC_RELEASE);
     e->smmu_restore_pending = FALSE;
+    e->init_signalled = FALSE;
     e->rpmh_on = FALSE;
     e->rpmh_mask = 0U;
     e->has_irq_desc = FALSE;
@@ -3196,9 +3368,9 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     KeInitializeEvent(&e->irq_evt, SynchronizationEvent, FALSE);
     KeInitializeEvent(&e->init_evt, SynchronizationEvent, FALSE);
     KeInitializeEvent(&e->pm_evt, SynchronizationEvent, FALSE);
-    KeInitializeEvent(&e->core_mutex, SynchronizationEvent, TRUE); /* Signalled = unlocked */
-    KeInitializeEvent(&e->arb_work_idle, IRIS_NOTIFICATION_EVENT, TRUE);
-    e->arb_work_idle_init = TRUE;
+    KeInitializeEvent(&e->io_drained, NotificationEvent, TRUE);
+    KeInitializeSpinLock(&e->power.queue_lock);
+    ExInitializeRundownProtection(&e->clients);
 
     if (trans && trans->Count >= 1U) {
         ULONG cnt = trans->List[0].Count;
@@ -3227,22 +3399,37 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
         klog_str(line, " ch="); klog_u32(line, e->arb.ClientHandle);
         iris_log_end(e->log, log_irql);
     }
-    if (NT_SUCCESS(arb_st)) {
-        __atomic_store_n(&e->hw_init_started, 1, __ATOMIC_RELEASE);
-        NTSTATUS hw_st = IrisCompleteHwInit(e);
-        if (!NT_SUCCESS(hw_st)) {
-            iris_cleanup_hw(e);
-            return hw_st;
-        }
-        return STATUS_SUCCESS;
+    NTSTATUS st = STATUS_SUCCESS;
+    if (NT_SUCCESS(arb_st)) st = IrisCompleteHwInit(e);
+    if (NT_SUCCESS(st)) {
+        e->power_workitem = IoAllocateWorkItem(e->fdo);
+        if (!e->power_workitem) st = STATUS_INSUFFICIENT_RESOURCES;
     }
+    if (NT_SUCCESS(st)) {
+        st = PsCreateSystemThread(&e->pm_thread, 0x00100000U, NULL, NULL, NULL, IrisPmWorker, e);
+    }
+    if (NT_SUCCESS(st)) {
+        IRIS_POWER_STATE d0 = {.DeviceState = PowerDeviceD0};
+        (void)PoSetPowerState(e->fdo, DevicePowerState, d0);
+        st = iris_power_register(&e->power, e->pdo, &e->pm_evt);
+        if (NT_SUCCESS(st)) {
+            __atomic_store_n(&e->power_online, 1, __ATOMIC_RELEASE);
+            PoFxStartDevicePowerManagement(e->power.handle);
+        }
+    }
+    if (!NT_SUCCESS(st)) {
+        iris_log_status(e->log, "IRIS_START: power/init failed=", (uint32_t)st);
+        iris_cleanup_hw(e, FALSE);
+        return st;
+    }
+    if (NT_SUCCESS(arb_st)) return STATUS_SUCCESS;
 
     /* uke_soc_arb not up yet: register an event-driven PnP device-interface
      * notification (ZERO polling) and return STATUS_SUCCESS immediately. */
     e->arb_workitem = IoAllocateWorkItem(e->fdo);
     if (!e->arb_workitem) {
         iris_log_text(e->log, "IRIS_ARB_DEFER: IoAllocateWorkItem failed");
-        iris_cleanup_hw(e);
+        iris_cleanup_hw(e, FALSE);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     NTSTATUS nst = IoRegisterPlugPlayNotification(
@@ -3256,7 +3443,7 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     );
     iris_log_status(e->log, "IRIS_ARB_DEFER: notif_st=", (uint32_t)nst);
     if (!NT_SUCCESS(nst)) {
-        iris_cleanup_hw(e);
+        iris_cleanup_hw(e, FALSE);
         return nst;
     }
     return STATUS_SUCCESS;
@@ -3274,7 +3461,11 @@ static NTSTATUS IrisPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
             st = Irp->IoStatus.Status;
             if (NT_SUCCESS(st) && !e->started) {
                 st = IrisStartDevice(e, trans);
-                if (NT_SUCCESS(st)) e->started = TRUE;
+                if (NT_SUCCESS(st)) {
+                    iris_lock(e);
+                    e->started = TRUE;
+                    iris_unlock(e);
+                }
             }
         }
         Irp->IoStatus.Status = st;
@@ -3283,9 +3474,9 @@ static NTSTATUS IrisPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
         return st;
     }
     if (minor == IRP_MN_STOP_DEVICE || minor == IRP_MN_SURPRISE_REMOVAL) {
-        iris_cleanup_hw(e);
+        iris_cleanup_hw(e, minor == IRP_MN_SURPRISE_REMOVAL);
     } else if (minor == IRP_MN_REMOVE_DEVICE) {
-        iris_cleanup_hw(e);
+        iris_cleanup_hw(e, FALSE);
         iris_log_destroy(e->log);
         UNICODE_STRING sym, legacy_sym;
         RtlInitUnicodeString(&sym, g_IrisSymLink);
@@ -3312,179 +3503,147 @@ static ULONG iris_map_system_to_device_power(ULONG sstate) {
     return 0U; /* PowerDeviceUnspecified: do not request D-IRP */
 }
 
-static NTSTATUS IrisLowerPowerComplete(PDEVICE_OBJECT Device, PIRP Irp, PVOID Context) {
-    (void)Device;
-    (void)Irp;
-    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
-    return IRIS_STATUS_MORE_PROCESSING_REQUIRED;
-}
-
-/* Runs at <= DISPATCH_LEVEL when the PPO-requested D-IRP finishes; completes the held S-IRP. */
-static VOID IrisDevicePowerCompleteForSystemIrp(PDEVICE_OBJECT Device,
-                                                UCHAR MinorFunction,
-                                                IRIS_POWER_STATE PowerState,
-                                                PVOID Context,
-                                                PIO_STATUS_BLOCK IoStatus) {
-    (void)Device;
-    (void)MinorFunction;
-    (void)PowerState;
-    PIRP s_irp = (PIRP)Context;
-    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(s_irp);
-    PDEVICE_OBJECT fdo = sl->DeviceObject;
-    NTSTATUS st = IoStatus ? IoStatus->Status : STATUS_UNSUCCESSFUL;
-    if (NT_SUCCESS(st) && fdo) {
-        IRIS_POWER_STATE sstate;
-        sstate.SystemState = sl->Parameters.Power.State;
-        (void)PoSetPowerState(fdo, SystemPowerState, sstate);
-    }
-    s_irp->IoStatus.Status = st;
-    PoStartNextPowerIrp(s_irp);
-    IoCompleteRequest(s_irp, IO_NO_INCREMENT);
-}
-
-/* Runs at <= DISPATCH_LEVEL after lower stack completes S-IRP; issues matching D-IRP via PoRequestPowerIrp. */
+/* Lower S-IRP completion transfers the request rundown reference to the
+ * sequencer. S0 must be reported to PoFx even on a lower-stack failure. */
 static NTSTATUS IrisSystemPowerComplete(PDEVICE_OBJECT Device, PIRP Irp, PVOID Context) {
-    IRIS_EXT *e = (IRIS_EXT *)Context;
     (void)Device;
-    if (!NT_SUCCESS(Irp->IoStatus.Status)) {
-        PoStartNextPowerIrp(Irp);
-        return STATUS_SUCCESS; /* STATUS_CONTINUE_COMPLETION */
-    }
-    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
-    ULONG target_dstate = iris_map_system_to_device_power(sl->Parameters.Power.State);
-    if (target_dstate == 0U || !e || !e->pdo) {
+    IRIS_POWER *p = Context;
+    ULONG target = iris_map_system_to_device_power(IoGetCurrentIrpStackLocation(Irp)->Parameters.Power.State);
+    if (target == PowerDeviceD3 && !NT_SUCCESS(Irp->IoStatus.Status)) {
+        __atomic_fetch_and(&p->blocked, ~IrisSleeping, __ATOMIC_RELEASE);
+        KeSetEvent(p->wake, IO_NO_INCREMENT, FALSE);
+        ExReleaseRundownProtection(&p->requests);
         PoStartNextPowerIrp(Irp);
         return STATUS_SUCCESS;
     }
-    IRIS_POWER_STATE dstate;
-    dstate.DeviceState = target_dstate;
-    NTSTATUS req_st = PoRequestPowerIrp(e->pdo,
-                                        IRP_MN_SET_POWER,
-                                        dstate,
-                                        IrisDevicePowerCompleteForSystemIrp,
-                                        Irp,
-                                        NULL);
-    if (req_st == STATUS_PENDING) {
-        return IRIS_STATUS_MORE_PROCESSING_REQUIRED;
+    iris_power_queue(p, IrisSystem, target, Irp);
+    return IRIS_STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static void iris_fail_sessions(IRIS_EXT *e) {
+    for (unsigned i = 0; i < MAX_SESSIONS; ++i) {
+        IRIS_USER_SESSION *us = e->sessions[i];
+        if (!us || us->firmware_lost) continue;
+        qcom_iris_session_fail(&us->sess, HFI_ERROR_FATAL);
+        us->firmware_lost = TRUE;
+        us->closing = TRUE;
+        us->out_buf_retry_mask = 0;
+        us->out_started = us->enc_started = FALSE;
+        us->drc_pending = us->drc_last_seen = FALSE;
+        us->draining = us->drain_last_seen = FALSE;
+        memset(us->in_buf_busy, 0, sizeof us->in_buf_busy);
+        memset(us->out_buf_in_hw, 0, sizeof us->out_buf_in_hw);
     }
-    /* PoRequestPowerIrp failed synchronously; completion callback will not run. */
-    Irp->IoStatus.Status = req_st;
-    PoStartNextPowerIrp(Irp);
-    return STATUS_SUCCESS;
+}
+
+/* DO_POWER_PAGABLE. Let admitted operations finish their bounded firmware
+ * waits with the IRQ worker live. Block new acquisitions before sampling the
+ * drain event, including operations racing the directed-down callback. */
+static void iris_enter_d3(IRIS_EXT *e, BOOLEAN runtime) {
+    iris_lock(e);
+    e->quiescing = TRUE;
+    iris_unlock(e);
+    (void)KeWaitForSingleObject(&e->io_drained, Executive, KernelMode, FALSE, NULL);
+    iris_lock(e);
+    e->recovery_armed = e->suspend_armed = FALSE;
+    BOOLEAN idle = e->pm_ref;
+    e->pm_ref = FALSE;
+    if (e->hw_ready) {
+        /* Ordinary RTD3 retains the firmware's remote-suspend context and
+         * session buffers. Never re-power just to issue PAS_SHUTDOWN here.
+         * Sx/DFx invalidate sessions, including S4 entered from RTD3. */
+        int rc = 0;
+        if (!runtime || e->core.powered) {
+            iris_fail_sessions(e);
+            if (!e->power_d3) rc = qcom_iris_core_deinit(&e->core);
+            e->core.powered = e->core.suspended = e->core.firmware_loaded = false;
+            e->core.state = QcomIrisCoreDeinit;
+            e->init_signalled = FALSE;
+            KeClearEvent(&e->init_evt);
+        }
+        iris_mmio_gate_off(e);
+        KeFlushQueuedDpcs();
+        e->cc_state.configured = e->cc_state.controller_on = e->cc_state.hardware_on = false;
+        /* Keep mmu.programmed: warm D0 must validate ownership before
+         * deciding whether SCTLR.M was lost and reprogramming the bank. */
+        e->smmu_restore_pending = TRUE;
+        BOOLEAN released = iris_set_rpmh(e, FALSE);
+        iris_log_d3(e->log, rc, released);
+    }
+    e->power_d3 = TRUE;
+    e->quiescing = FALSE;
+    iris_unlock(e);
+    if (idle) PoFxIdleComponent(e->power.handle, 0, 0);
+}
+
+/* The one outstanding device set-power IRP owns the preallocated work item
+ * and a requests rundown reference. No waits in DispatchPower or completion.
+ * D3 runs before forwarding, D0 after lower completion, both at PASSIVE. */
+static VOID IrisDevicePowerWork(PDEVICE_OBJECT device, PVOID context) {
+    IRIS_EXT *e = device->DeviceExtension;
+    PIRP irp = context;
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(irp);
+    IRIS_POWER_STATE state = {.DeviceState = sl->Parameters.Power.State};
+    if (state.DeviceState == PowerDeviceD3) {
+        (void)PoSetPowerState(device, DevicePowerState, state);
+        iris_enter_d3(e, __atomic_load_n(&e->power.runtime_d3, __ATOMIC_ACQUIRE));
+        PIO_STACK_LOCATION next = sl - 1;
+        memcpy(next, sl, offsetof(IO_STACK_LOCATION, CompletionRoutine));
+        next->Control = 0;
+        PoStartNextPowerIrp(irp);
+        (void)PoCallDriver(e->lower, irp);
+    } else {
+        if (NT_SUCCESS(irp->IoStatus.Status)) {
+            iris_lock(e);
+            if (e->hw_ready && e->power_d3) {
+                e->init_rc = iris_smmu_resume_restore(e);
+                iris_log_d0(e->log, e->init_rc);
+                if (!e->init_rc) iris_reap_sessions(e, TRUE);
+            }
+            e->power_d3 = FALSE;
+            iris_unlock(e);
+            (void)PoSetPowerState(device, DevicePowerState, state);
+        }
+        PoStartNextPowerIrp(irp);
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+    }
+    ExReleaseRundownProtection(&e->power.requests);
+}
+
+static NTSTATUS IrisLowerPowerComplete(PDEVICE_OBJECT device, PIRP irp, PVOID context) {
+    (void)device;
+    IRIS_EXT *e = context;
+    IoQueueWorkItem(e->power_workitem, IrisDevicePowerWork, IRIS_WORK_QUEUE_DELAYED, irp);
+    return IRIS_STATUS_MORE_PROCESSING_REQUIRED;
 }
 
 static NTSTATUS IrisPower(PDEVICE_OBJECT Dev, PIRP Irp) {
-    IRIS_EXT *e = (IRIS_EXT *)Dev->DeviceExtension;
+    IRIS_EXT *e = Dev->DeviceExtension;
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
-
     if (sl->MinorFunction == IRP_MN_SET_POWER) {
-        if (sl->Parameters.Power.Type == SystemPowerState) {
-            ULONG target_dstate = iris_map_system_to_device_power(sl->Parameters.Power.State);
-            if (e->started && e->pdo && target_dstate != 0U) {
-                /* WDM PPO rule: forward S-IRP down first, request matching D-IRP in completion routine. */
-                IoMarkIrpPending(Irp);
+        BOOLEAN system = sl->Parameters.Power.Type == SystemPowerState;
+        ULONG target = system ? iris_map_system_to_device_power(sl->Parameters.Power.State)
+                              : sl->Parameters.Power.State;
+        if ((target == PowerDeviceD0 || target == PowerDeviceD3) &&
+            __atomic_load_n(&e->power_online, __ATOMIC_ACQUIRE) &&
+            ExAcquireRundownProtection(&e->power.requests)) {
+            IoMarkIrpPending(Irp);
+            if (!system && target == PowerDeviceD3) {
+                IoQueueWorkItem(e->power_workitem, IrisDevicePowerWork, IRIS_WORK_QUEUE_DELAYED, Irp);
+            } else {
+                if (system) __atomic_fetch_or(&e->power.blocked, IrisSleeping, __ATOMIC_ACQ_REL);
                 PIO_STACK_LOCATION next = sl - 1;
                 memcpy(next, sl, offsetof(IO_STACK_LOCATION, CompletionRoutine));
-                next->CompletionRoutine = (PVOID)IrisSystemPowerComplete;
-                next->Context = e;
-                next->Control = 0xE0U; /* SL_INVOKE_ON_CANCEL | SUCCESS | ERROR */
+                next->CompletionRoutine = system ? (PVOID)IrisSystemPowerComplete : (PVOID)IrisLowerPowerComplete;
+                next->Context = system ? (PVOID)&e->power : (PVOID)e;
+                next->Control = 0xE0U; /* invoke on success, error or cancellation */
                 (void)PoCallDriver(e->lower, Irp);
-                return STATUS_PENDING;
             }
-        } else if (sl->Parameters.Power.Type == DevicePowerState) {
-            ULONG dstate = sl->Parameters.Power.State;
-            if (dstate >= PowerDeviceD3) {
-                IRIS_POWER_STATE pstate;
-                pstate.DeviceState = dstate;
-                (void)PoSetPowerState(Dev, DevicePowerState, pstate);
-                if (e->started && e->hw_ready) {
-                    /* Gate new IRQs and drain ISR/DPC before taking core_mutex to serialize with IrisIrqWorker.
-                     * iris_irq_mask_hw checks e->vpu_mmio_on inside KeSynchronizeExecution so it can never
-                     * touch unclocked VPU MMIO concurrently with IrisPmWorker autosuspend. */
-                    __atomic_store_n(&e->power_d3, 1, __ATOMIC_RELEASE);
-                    iris_irq_mask_hw(e);
-                    KeFlushQueuedDpcs();
-                    __atomic_store_n(&e->irq_pending, 0, __ATOMIC_RELEASE);
-
-                    iris_lock(e);
-                    e->recovery_armed = 0;
-                    e->suspend_armed  = 0;
-                    for (uint32_t i = 0; i < MAX_SESSIONS; i++) {
-                        IRIS_USER_SESSION *us = e->sessions[i];
-                        if (!us) continue;
-                        qcom_iris_session_fail(&us->sess, HFI_ERROR_FATAL);
-                        us->out_buf_retry_mask = 0U;
-                        us->out_started     = FALSE;
-                        us->enc_started     = FALSE;
-                        us->drc_pending     = FALSE;
-                        us->drc_last_seen   = FALSE;
-                        us->draining        = FALSE;
-                        us->drain_last_seen = FALSE;
-                        for (uint32_t k = 0; k < MAX_INPUT_BUFS; k++) us->in_buf_busy[k] = FALSE;
-                        for (uint32_t k = 0; k < MAX_OUTPUT_BUFS; k++) us->out_buf_in_hw[k] = FALSE;
-                    }
-                    int rc = qcom_iris_core_deinit(&e->core);
-                    iris_mmio_gate_off(e);
-                    KeFlushQueuedDpcs();
-                    __atomic_store_n(&e->irq_pending, 0, __ATOMIC_RELEASE);
-                    /* A cold S4/D3 cycle loses programmed PLL/clocks and VPU power/firmware state;
-                     * keep e->mmu.programmed intact so warm D3->D0 avoids ArmSmmu4KBusy while cold
-                     * S4->D0 still detects SCTLR.M == 0 in iris_smmu_resume_restore(). */
-                    e->cc_state.configured    = false;
-                    e->cc_state.controller_on = false;
-                    e->cc_state.hardware_on   = false;
-                    e->core.powered           = false;
-                    e->core.suspended         = false;
-                    e->core.firmware_loaded   = false;
-                    e->core.usage             = 0;
-                    e->core.state             = QcomIrisCoreDeinit;
-                    e->smmu_restore_pending   = TRUE;
-                    BOOLEAN released = iris_set_rpmh(e, FALSE);
-                    iris_log_d3(e->log, rc, released);
-                    iris_unlock(e);
-                }
-            } else if (dstate == PowerDeviceD0) {
-                /* DO_POWER_PAGABLE dispatches here at PASSIVE_LEVEL. Keep D3 gating
-                 * in place until the lower device has finished its D0 transition. */
-                KEVENT completed;
-                KeInitializeEvent(&completed, NotificationEvent, FALSE);
-                /* WDK IoCopyCurrentIrpStackLocationToNext / IoSetCompletionRoutine
-                 * are macros, so replicate them using the minimal WDM declarations. */
-                PIO_STACK_LOCATION next = sl - 1;
-                memcpy(next, sl, offsetof(IO_STACK_LOCATION, CompletionRoutine));
-                next->CompletionRoutine = (PVOID)IrisLowerPowerComplete;
-                next->Context = &completed;
-                next->Control = 0xE0U; /* SL_INVOKE_ON_CANCEL | SUCCESS | ERROR */
-                NTSTATUS status = PoCallDriver(e->lower, Irp);
-                if (status == STATUS_PENDING) {
-                    (void)KeWaitForSingleObject(&completed, Executive, KernelMode, FALSE, NULL);
-                }
-                status = Irp->IoStatus.Status;
-                if (NT_SUCCESS(status)) {
-                    if (e->started && e->hw_ready) {
-                        iris_lock(e);
-                        if (e->power_d3) {
-                            e->smmu_restore_pending = TRUE;
-                            int rc = iris_smmu_resume_restore(e);
-                            e->init_rc = rc;
-                            iris_log_d0(e->log, rc);
-                            __atomic_store_n(&e->power_d3, 0, __ATOMIC_RELEASE);
-                        }
-                        iris_unlock(e);
-                    }
-                    IRIS_POWER_STATE pstate;
-                    pstate.DeviceState = PowerDeviceD0;
-                    (void)PoSetPowerState(Dev, DevicePowerState, pstate);
-                }
-                PoStartNextPowerIrp(Irp);
-                IoCompleteRequest(Irp, IO_NO_INCREMENT);
-                return status;
-            }
+            return STATUS_PENDING;
         }
     } else if (sl->MinorFunction == IRP_MN_QUERY_POWER) {
         Irp->IoStatus.Status = STATUS_SUCCESS;
     }
-
     PoStartNextPowerIrp(Irp);
     IoSkipCurrentIrpStackLocation(Irp);
     return PoCallDriver(e->lower, Irp);
