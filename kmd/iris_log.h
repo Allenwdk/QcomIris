@@ -3,7 +3,7 @@
 /* Per-device Iris diagnostics. Only the work item touches the filesystem.
  * The spin lock protects a single record or a bounded in-memory snapshot,
  * never a file operation, session wait or firmware transaction. */
-#define IRIS_LOG_VERSION "=== QcomIris v2.6.1.5-uke (SM7675 Iris v3 / vpu30_2v Hardware Video Codec) ==="
+#define IRIS_LOG_VERSION "=== QcomIris v2.6.1.6-uke (SM7675 Iris v3 / vpu30_2v Hardware Video Codec) ==="
 #define IRIS_LOG_PREFIX_BYTES 256U
 #define IRIS_LOG_RECORD_BYTES 512U
 

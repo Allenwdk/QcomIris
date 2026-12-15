@@ -81,6 +81,8 @@ static int boot(struct qcom_iris_core *c)
 static int unload_firmware(struct qcom_iris_core *c)
 {
     if (!c->firmware_loaded) return 0;
+    /* PAS_SHUTDOWN on a power-collapsed VPU hangs the TZ/NoC bus; refuse unless powered. */
+    if (!c->powered) return -EIO;
     int ret = c->ops->unload_firmware(c->ops->context);
     if (!ret) c->firmware_loaded = false;
     return ret;
@@ -139,7 +141,28 @@ error:
 int qcom_iris_core_deinit(struct qcom_iris_core *c)
 {
     if (c->state == QcomIrisCoreDeinit) return 0;
-    int ret = c->suspended ? qcom_iris_core_get(c) : (c->usage++, 0);
+    int ret = 0;
+    if (c->suspended) {
+        if (c->firmware_loaded && !c->powered) {
+            /* Power on clocks/GDSC so PAS_SHUTDOWN never touches a collapsed VPU;
+             * no need to boot firmware or send HFI commands during teardown. */
+            ret = power_on(c);
+            if (!ret) {
+                c->suspended = false;
+                c->usage++;
+            }
+        } else if (c->powered) {
+            c->suspended = false;
+            c->usage++;
+        } else {
+            /* Already power-collapsed with no firmware loaded. */
+            c->suspended = false;
+            c->state = QcomIrisCoreDeinit;
+            return 0;
+        }
+    } else {
+        c->usage++;
+    }
     if (!ret) {
         ret = unload_firmware(c);
         if (!ret) ret = power_off(c);
@@ -192,7 +215,9 @@ off:
 int qcom_iris_core_get(struct qcom_iris_core *c)
 {
     if (c->suspended) {
-        /* iris_pm_resume does the work only for an initialized core */
+        /* iris_pm_resume does the work only for an initialized core; never clear suspended
+         * on QcomIrisCoreError with powered == false. */
+        if (c->state == QcomIrisCoreError) return -EINVAL;
         if (c->state == QcomIrisCoreInit) {
             const int ret = resume(c);
             if (ret) return ret;

@@ -379,6 +379,7 @@ typedef struct _IRIS_EXT {
     volatile LONG      stop_req;
     volatile LONG      irq_pending;
     volatile LONG      irq_enabled;
+    volatile LONG      vpu_mmio_on;
     volatile LONG      recovery_armed;
     volatile LONG      suspend_armed;
     BOOLEAN            smmu_restore_pending;
@@ -523,8 +524,16 @@ static int tbl_publish(void *cookie, volatile uint64_t *page, size_t bytes) {
 }
 
 /* ---- Register I/O Callbacks ---- */
-static uint32_t cb_vpu_rd(void *ctx, uint32_t off) { return rd32(((IRIS_EXT *)ctx)->vpu_va, off); }
-static void cb_vpu_wr(void *ctx, uint32_t off, uint32_t v) { wr32(((IRIS_EXT *)ctx)->vpu_va, off, v); }
+static uint32_t cb_vpu_rd(void *ctx, uint32_t off) {
+    IRIS_EXT *e = (IRIS_EXT *)ctx;
+    if (!e->vpu_va || !__atomic_load_n(&e->vpu_mmio_on, __ATOMIC_ACQUIRE)) return 0U;
+    return rd32(e->vpu_va, off);
+}
+static void cb_vpu_wr(void *ctx, uint32_t off, uint32_t v) {
+    IRIS_EXT *e = (IRIS_EXT *)ctx;
+    if (!e->vpu_va || !__atomic_load_n(&e->vpu_mmio_on, __ATOMIC_ACQUIRE)) return;
+    wr32(e->vpu_va, off, v);
+}
 static void cb_delay_us(void *ctx, unsigned us) {
     (void)ctx;
     if (us >= 50U && KeGetCurrentIrql() == PASSIVE_LEVEL) {
@@ -1072,6 +1081,21 @@ static int cb_prepare_boot(void *ctx) {
     return 0;
 }
 
+static BOOLEAN iris_mmio_gate_off_sync(PVOID ctx) {
+    IRIS_EXT *e = (IRIS_EXT *)ctx;
+    __atomic_store_n(&e->irq_enabled, 0, __ATOMIC_RELEASE);
+    if (e->vpu_va && __atomic_load_n(&e->vpu_mmio_on, __ATOMIC_ACQUIRE)) {
+        uint32_t m = rd32(e->vpu_va, IRIS_WRAPPER_INTR_MASK);
+        wr32(e->vpu_va, IRIS_WRAPPER_INTR_MASK, m | IRIS_INTR_BITS);
+    }
+    __atomic_store_n(&e->vpu_mmio_on, 0, __ATOMIC_RELEASE);
+    return TRUE;
+}
+static void iris_mmio_gate_off(IRIS_EXT *e) {
+    if (e->irq_obj) (void)KeSynchronizeExecution(e->irq_obj, iris_mmio_gate_off_sync, e);
+    else            (void)iris_mmio_gate_off_sync(e);
+}
+
 static int cb_power_on_ctrl(void *ctx) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
     if (!iris_set_rpmh(e, TRUE)) return -5;
@@ -1081,6 +1105,7 @@ static int cb_power_on_ctrl(void *ctx) {
         (void)iris_set_rpmh(e, FALSE);
         return -5;
     }
+    __atomic_store_n(&e->vpu_mmio_on, 1, __ATOMIC_RELEASE);
     return 0;
 }
 static int cb_power_on_hw(void *ctx) {
@@ -1104,42 +1129,53 @@ static int cb_power_off_hw(void *ctx) {
 static int cb_power_off_ctrl(void *ctx) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
     if (!e->cc_state.controller_on) {
+        iris_mmio_gate_off(e);
         (void)iris_set_rpmh(e, FALSE);
         return 0;
     }
-    /* Exact SM7675 OEM controller power-off sequence (UkeVideoProbe.cpp). */
-    const uint32_t lpi = 0xB0054U, lpi_status = 0xB0058U;
-    const uint32_t noc_clock = 0xE0020U, noc_reset = 0xE0018U, spare = 0xE0028U;
-    wr32(e->vpu_va, lpi, 0U);
-    for (unsigned i = 0; rd32(e->vpu_va, lpi_status) != 0U; ++i) {
-        if (i == 10U) {
-            iris_log_text(e->log, "IRIS_POWER: lpi_status timeout, forcing controller reset");
-            break;
+    if (__atomic_load_n(&e->vpu_mmio_on, __ATOMIC_ACQUIRE)) {
+        /* Exact SM7675 OEM controller power-off sequence (UkeVideoProbe.cpp). */
+        const uint32_t lpi = 0xB0054U, lpi_status = 0xB0058U;
+        const uint32_t noc_clock = 0xE0020U, noc_reset = 0xE0018U, spare = 0xE0028U;
+        wr32(e->vpu_va, lpi, 0U);
+        for (unsigned i = 0; rd32(e->vpu_va, lpi_status) != 0U; ++i) {
+            if (i == 10U) {
+                iris_log_text(e->log, "IRIS_POWER: lpi_status timeout, forcing controller reset");
+                break;
+            }
+            cb_delay_us(e, 200U);
         }
-        cb_delay_us(e, 200U);
+        wr32(e->vpu_va, 0xC0014U, 3U);
+        wr32(e->vpu_va, 0xC0018U, 1U);
+        wr32(e->vpu_va, 0xC0018U, 0U);
+        wr32(e->vpu_va, 0xC0014U, 0U);
+        if (!sm7675_video_cc_reset_controller(&e->cc_io)) {
+            iris_log_text(e->log, "IRIS_POWER: controller reset failed, proceeding to gate clocks");
+        }
+        wr32(e->vpu_va, noc_clock, rd32(e->vpu_va, noc_clock) | 1U);
+        wr32(e->vpu_va, noc_reset, rd32(e->vpu_va, noc_reset) | 1U);
+        for (unsigned i = 0; (rd32(e->vpu_va, spare) & 1U) != 0U; ++i) {
+            if (i == 50U) {
+                iris_log_text(e->log, "IRIS_POWER: noc spare poll timeout, continuing reset");
+                break;
+            }
+            sleep_ms(1U);
+        }
+        wr32(e->vpu_va, spare, rd32(e->vpu_va, spare) | 2U);
+        if (!sm7675_video_cc_xo_reset(&e->cc_io, true)) {
+            iris_log_text(e->log, "IRIS_POWER: xo_reset assert failed, continuing");
+        }
+        wr32(e->vpu_va, noc_reset, rd32(e->vpu_va, noc_reset) & ~1U);
+        cb_delay_us(e, 100U);
+        if (!sm7675_video_cc_xo_reset(&e->cc_io, false)) {
+            iris_log_text(e->log, "IRIS_POWER: xo_reset deassert failed, continuing");
+        }
+        wr32(e->vpu_va, spare, rd32(e->vpu_va, spare) & ~2U);
+        wr32(e->vpu_va, noc_clock, rd32(e->vpu_va, noc_clock) & ~1U);
     }
-    wr32(e->vpu_va, 0xC0014U, 3U);
-    wr32(e->vpu_va, 0xC0018U, 1U);
-    wr32(e->vpu_va, 0xC0018U, 0U);
-    wr32(e->vpu_va, 0xC0014U, 0U);
+    /* Synchronize with DIRQL ISR/D3 power paths BEFORE gating clocks or GDSC. */
+    iris_mmio_gate_off(e);
     int rc = 0;
-    if (!sm7675_video_cc_reset_controller(&e->cc_io)) rc = -5;
-    wr32(e->vpu_va, noc_clock, rd32(e->vpu_va, noc_clock) | 1U);
-    wr32(e->vpu_va, noc_reset, rd32(e->vpu_va, noc_reset) | 1U);
-    for (unsigned i = 0; (rd32(e->vpu_va, spare) & 1U) != 0U; ++i) {
-        if (i == 50U) {
-            iris_log_text(e->log, "IRIS_POWER: noc spare poll timeout, continuing reset");
-            break;
-        }
-        sleep_ms(1U);
-    }
-    wr32(e->vpu_va, spare, rd32(e->vpu_va, spare) | 2U);
-    if (!sm7675_video_cc_xo_reset(&e->cc_io, true)) rc = -5;
-    wr32(e->vpu_va, noc_reset, rd32(e->vpu_va, noc_reset) & ~1U);
-    cb_delay_us(e, 100U);
-    if (!sm7675_video_cc_xo_reset(&e->cc_io, false)) rc = -5;
-    wr32(e->vpu_va, spare, rd32(e->vpu_va, spare) & ~2U);
-    wr32(e->vpu_va, noc_clock, rd32(e->vpu_va, noc_clock) & ~1U);
     if (!sm7675_video_cc_controller_off(&e->cc_io, &e->cc_state)) {
         e->videocc_fail = e->cc_state.failed_step | (e->cc_state.failed_value << 8);
         rc = -5;
@@ -1150,7 +1186,7 @@ static int cb_power_off_ctrl(void *ctx) {
 
 static BOOLEAN iris_irq_unmask_sync(PVOID ctx) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
-    if (!e->vpu_va) return FALSE;
+    if (!e->vpu_va || !__atomic_load_n(&e->vpu_mmio_on, __ATOMIC_ACQUIRE)) return FALSE;
     __atomic_store_n(&e->irq_enabled, 1, __ATOMIC_RELEASE);
     uint32_t m = rd32(e->vpu_va, IRIS_WRAPPER_INTR_MASK);
     wr32(e->vpu_va, IRIS_WRAPPER_INTR_MASK, m & ~IRIS_INTR_BITS);
@@ -1158,8 +1194,8 @@ static BOOLEAN iris_irq_unmask_sync(PVOID ctx) {
 }
 static BOOLEAN iris_irq_mask_sync(PVOID ctx) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
-    if (!e->vpu_va) return FALSE;
     __atomic_store_n(&e->irq_enabled, 0, __ATOMIC_RELEASE);
+    if (!e->vpu_va || !__atomic_load_n(&e->vpu_mmio_on, __ATOMIC_ACQUIRE)) return TRUE;
     uint32_t m = rd32(e->vpu_va, IRIS_WRAPPER_INTR_MASK);
     wr32(e->vpu_va, IRIS_WRAPPER_INTR_MASK, m | IRIS_INTR_BITS);
     return TRUE;
@@ -1235,7 +1271,8 @@ static VOID IrisIrqDpc(PKDPC Dpc, PVOID Ctx, PVOID A1, PVOID A2) {
 static BOOLEAN IrisIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
     (void)Interrupt;
     IRIS_EXT *e = (IRIS_EXT *)ServiceContext;
-    if (!e->vpu_va || !__atomic_load_n(&e->irq_enabled, __ATOMIC_ACQUIRE)) return FALSE;
+    if (!e->vpu_va || !__atomic_load_n(&e->irq_enabled, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&e->vpu_mmio_on, __ATOMIC_ACQUIRE)) return FALSE;
     /* Mask at VPU wrapper immediately so level-triggered SPI 174 cannot re-fire before worker drains HFI */
     uint32_t m = rd32(e->vpu_va, IRIS_WRAPPER_INTR_MASK);
     wr32(e->vpu_va, IRIS_WRAPPER_INTR_MASK, m | IRIS_INTR_BITS);
@@ -2007,6 +2044,10 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
                 }
             }
         }
+        /* Inspect VP9 invisible-frame header BEFORE memset(resp) overwrites shared SystemBuffer! */
+        BOOLEAN vp9_invis = (us->out_started && !us->drc_pending && !us->draining &&
+                             us->sess.codec == QcomIrisCodecVp9 && queued_in && req.in_bytes > 0U &&
+                             iris_vp9_is_invisible_frame((const uint8_t *)buf + sizeof(WIN_IRIS_DECODE_REQ), req.in_bytes));
         /* Input bitstream is now safely copied into DMA buffer; safe to initialize output header */
         memset(resp, 0, sizeof(*resp));
         if (rc == 0 && (req.flags & IRIS_DECODE_FLAG_DRAIN)) {
@@ -2021,9 +2062,6 @@ static NTSTATUS IrisDeviceControl(PDEVICE_OBJECT Dev, PIRP Irp) {
          * - 40 ms bounded wait in steady-state streaming (avoids 1500 ms stall on B-frames/headers)
          * - Up to 1500 ms for explicit single-shot drain or initial/DRC startup
          */
-        BOOLEAN vp9_invis = (us->out_started && !us->drc_pending && !us->draining &&
-                             us->sess.codec == QcomIrisCodecVp9 && queued_in && req.in_bytes > 0U &&
-                             iris_vp9_is_invisible_frame((const uint8_t *)buf + sizeof(WIN_IRIS_DECODE_REQ), req.in_bytes));
         uint32_t start_zero_seq = us->zero_out_seq;
         uint64_t start_ms = now_ms_host();
         uint64_t wait_ms = us->decode_order ? 80ULL : 40ULL;
@@ -3360,13 +3398,11 @@ static NTSTATUS IrisPower(PDEVICE_OBJECT Dev, PIRP Irp) {
                 pstate.DeviceState = dstate;
                 (void)PoSetPowerState(Dev, DevicePowerState, pstate);
                 if (e->started && e->hw_ready) {
-                    /* Gate new IRQs and drain ISR/DPC before taking core_mutex to serialize with IrisIrqWorker. */
+                    /* Gate new IRQs and drain ISR/DPC before taking core_mutex to serialize with IrisIrqWorker.
+                     * iris_irq_mask_hw checks e->vpu_mmio_on inside KeSynchronizeExecution so it can never
+                     * touch unclocked VPU MMIO concurrently with IrisPmWorker autosuspend. */
                     __atomic_store_n(&e->power_d3, 1, __ATOMIC_RELEASE);
-                    if (e->vpu_va && e->cc_state.controller_on) {
-                        iris_irq_mask_hw(e);
-                    } else {
-                        __atomic_store_n(&e->irq_enabled, 0, __ATOMIC_RELEASE);
-                    }
+                    iris_irq_mask_hw(e);
                     KeFlushQueuedDpcs();
                     __atomic_store_n(&e->irq_pending, 0, __ATOMIC_RELEASE);
 
@@ -3388,18 +3424,15 @@ static NTSTATUS IrisPower(PDEVICE_OBJECT Dev, PIRP Irp) {
                         for (uint32_t k = 0; k < MAX_OUTPUT_BUFS; k++) us->out_buf_in_hw[k] = FALSE;
                     }
                     int rc = qcom_iris_core_deinit(&e->core);
-                    if (e->vpu_va && e->cc_state.controller_on) {
-                        iris_irq_mask_hw(e);
-                    }
-                    __atomic_store_n(&e->irq_enabled, 0, __ATOMIC_RELEASE);
+                    iris_mmio_gate_off(e);
                     KeFlushQueuedDpcs();
                     __atomic_store_n(&e->irq_pending, 0, __ATOMIC_RELEASE);
-                    /* A cold S4/D3 cycle loses programmed PLL/clocks, SMMU CB, and VPU power/firmware state;
-                     * unconditionally reset software state and force-release RPMh votes regardless of deinit rc. */
+                    /* A cold S4/D3 cycle loses programmed PLL/clocks and VPU power/firmware state;
+                     * keep e->mmu.programmed intact so warm D3->D0 avoids ArmSmmu4KBusy while cold
+                     * S4->D0 still detects SCTLR.M == 0 in iris_smmu_resume_restore(). */
                     e->cc_state.configured    = false;
                     e->cc_state.controller_on = false;
                     e->cc_state.hardware_on   = false;
-                    e->mmu.programmed         = false;
                     e->core.powered           = false;
                     e->core.suspended         = false;
                     e->core.firmware_loaded   = false;
