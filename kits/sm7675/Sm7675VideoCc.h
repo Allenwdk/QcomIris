@@ -30,6 +30,7 @@ enum sm7675_video_cc_step {
     Sm7675VideoStepPll0Lock, Sm7675VideoStepPll1Lock, Sm7675VideoStepRcg, Sm7675VideoStepMvs0cGdsc,
     Sm7675VideoStepMvs0Gdsc, Sm7675VideoStepAxiClock, Sm7675VideoStepCtrlClock, Sm7675VideoStepHwClock,
     Sm7675VideoStepRate, Sm7675VideoStepHwMode, Sm7675VideoStepReset, Sm7675VideoStepPowerOff,
+    Sm7675VideoStepCriticalClock,
 };
 struct sm7675_video_cc_state {
     bool configured;        /* the PLLs were configured and the always-on branches turned on */
@@ -46,8 +47,7 @@ struct sm7675_video_cc_state {
  * read-only MVS0 divider. Returns false for a rate outside the table. */
 bool sm7675_video_cc_mvs0_rate_supported(uint32_t hz);
 
-/* videocc probe: the always-on branches (GCC video AHB and XO, videocc AHB, XO and sleep) and both PLLs configured (left in standby,
- * as clk_lucid_ole_pll_configure leaves them). PLL0 is configured for mvs0_hz so the root needs no later rate change. */
+/* Verify the critical branches and configure PLL0 for mvs0_hz in standby. */
 bool sm7675_video_cc_configure(const struct sm7675_video_cc_io *, struct sm7675_video_cc_state *, uint32_t mvs0_hz);
 /* iris_vpu_power_on_controller: MVS0C domain on, GCC_VIDEO_AXI0 reset pulsed, AXI clock, controller clock (PLL0 and the MVS0 root
  * enabled under it). */

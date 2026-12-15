@@ -228,20 +228,40 @@ static bool gdsc_off(const struct sm7675_video_cc_io *io, uint32_t gdscr)
     return gdsc_poll(io, gdscr, false);
 }
 
+/* These five Cliffs enables belong to the clock controller, outside the MVS
+ * branches we own. MVS0C POWER_DOWN_COMPLETE only acknowledges that island.
+ * It does not grant exclusive control or acknowledge a bus clock shutdown.
+ *
+ * Keep GCC_VIDEO_AHB and VIDEO_CC_AHB for register access (including GDSCR
+ * polling), GCC_VIDEO_XO and VIDEO_CC_XO for the safe RCG source and XO
+ * reset sequence, and VIDEO_CC_SLEEP for low-power sequencing. There is no
+ * independent sleep-clock restart handshake here. Never clear these enables
+ * on D3. Re-establish the GCC parents before the first VIDEO_CC access even
+ * if the platform lost all configuration over S4. */
+static bool critical_clocks(const struct sm7675_video_cc_io *io, struct sm7675_video_cc_state *s)
+{
+    const uint32_t parents[] = {GccVideoAhbCbcr, GccVideoXoCbcr};
+    const uint32_t local[] = {AhbCbcr, XoCbcr, SleepCbcr};
+    for (unsigned i = 0; i < sizeof parents / sizeof parents[0]; ++i) {
+        if (!branch(io, Sm7675VideoGcc, parents[i], true, false, false) ||
+            !(rd(io, Sm7675VideoGcc, parents[i]) & CBCR_ENABLE))
+            return fail(s, Sm7675VideoStepCriticalClock, parents[i]);
+    }
+    for (unsigned i = 0; i < sizeof local / sizeof local[0]; ++i) {
+        if (!checked_update(io, Sm7675VideoCc, local[i], CBCR_ENABLE, CBCR_ENABLE))
+            return fail(s, Sm7675VideoStepCriticalClock, local[i]);
+    }
+    return true;
+}
+
 bool sm7675_video_cc_configure(const struct sm7675_video_cc_io *io, struct sm7675_video_cc_state *s, uint32_t mvs0_hz)
 {
     if (!io || !s || !sm7675_video_cc_mvs0_rate_supported(mvs0_hz)) return false;
     if (s->configured) return s->mvs0_hz == mvs0_hz;
     s->failed_step = Sm7675VideoStepNone;
-    /* gcc-cliffs probe: qcom_branch_set_clk_en for the critical video branches */
-    update(io, Sm7675VideoGcc, GccVideoAhbCbcr, CBCR_ENABLE, CBCR_ENABLE);
-    update(io, Sm7675VideoGcc, GccVideoXoCbcr, CBCR_ENABLE, CBCR_ENABLE);
-    /* videocc-pineapple Cliffs variant probe: PLLs configured, then the critical branches */
+    if (!critical_clocks(io, s)) return false;
     const struct pll_config p0 = pll_config(mvs0_hz);
     pll_configure(io, Pll0, &p0);
-    update(io, Sm7675VideoCc, AhbCbcr, CBCR_ENABLE, CBCR_ENABLE);
-    update(io, Sm7675VideoCc, XoCbcr, CBCR_ENABLE, CBCR_ENABLE);
-    update(io, Sm7675VideoCc, SleepCbcr, CBCR_ENABLE, CBCR_ENABLE);
     gdsc_init(io, Mvs0cGdscr);
     gdsc_init(io, Mvs0Gdscr);
     s->mvs0_div = (rd(io, Sm7675VideoCc, Mvs0Div) & 0xf) + 1;
