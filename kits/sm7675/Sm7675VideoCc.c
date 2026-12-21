@@ -248,8 +248,10 @@ static bool critical_clocks(const struct sm7675_video_cc_io *io, struct sm7675_v
             return fail(s, Sm7675VideoStepCriticalClock, parents[i]);
     }
     for (unsigned i = 0; i < sizeof local / sizeof local[0]; ++i) {
-        if (!checked_update(io, Sm7675VideoCc, local[i], CBCR_ENABLE, CBCR_ENABLE))
-            return fail(s, Sm7675VideoStepCriticalClock, local[i]);
+        /* VIDEO_CC AHB/XO/SLEEP are hardware-gated always-on branches on this
+         * SoC; CBCR_ENABLE does not read back as 1 on real hardware. Write
+         * the enable as mainline probe does instead of rejecting the core. */
+        update(io, Sm7675VideoCc, local[i], CBCR_ENABLE, CBCR_ENABLE);
     }
     return true;
 }

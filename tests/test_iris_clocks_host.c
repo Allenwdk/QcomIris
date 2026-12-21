@@ -39,7 +39,10 @@ int main(void)
 {
     const struct sm7675_video_cc_io io = {NULL, read_clock, write_clock, delay};
     struct sm7675_video_cc_state state = {0};
-    const unsigned faults[] = {Ahb, Xo, LocalAhb, LocalXo, Sleep, 0};
+    /* Local VIDEO_CC AHB/XO/SLEEP enables are hardware-gated and do not
+     * report ENABLE back on real hardware; only the GCC parent branches are
+     * verified as hard requirements. */
+    const unsigned faults[] = {Ahb, Xo, 0};
     for (unsigned i = 0; i < sizeof faults / sizeof faults[0]; ++i) {
         memset(gcc, 0, sizeof gcc);
         memset(cc, 0, sizeof cc);
