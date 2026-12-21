@@ -7,7 +7,7 @@ Qualcomm SM7675 Iris v3 hardware video decode and encode driver for Windows 11 A
 
 ## Pad 7 package
 
-* `kmd/QcomIris.inf` installs version 2.6.1.7 for `ACPI\QCOM0733` and `ACPI\UKEV0001`. Extract the stock firmware separately to `%SystemRoot%\System32\drivers\WinUkeFw\fw_video\vpu30_2v.mbn`. It is not part of the driver catalog.
+* `kmd/QcomIris.inf` installs version 2.6.1.11 for `ACPI\QCOM0733` and `ACPI\UKEV0001`. Extract the stock firmware separately to `%SystemRoot%\System32\drivers\WinUkeFw\fw_video\vpu30_2v.mbn`. It is not part of the driver catalog.
 * `IOCTL_IRIS_GET_INFO` exposes the hardware codec mask. Expect `0x7` for H.264, HEVC and VP9 decode. H.264 and HEVC encode are available. This firmware rejects AV1 sessions with `-95`.
 * The first two power records in `%PUBLIC%\winuke_iris.log` describe the latest D3 and D0 pair for this device start. Match their `cycle` values. The writer preserves these records when codec history rolls over. A failed D0 translation sync leaves initialization pending. Check `init_rc` before use.
 * Compile both the ARM64X and x86 Media Foundation transforms with `QCOM_IRIS_NO_AV1`. Register each installed DLL using the matching System32 or SysWOW64 copy of regsvr32. The [D3D11VA bridge](https://github.com/Allenwdk/Adreno740-D3D11-DXVK) checks the same runtime mask before advertising profiles or creating a session.

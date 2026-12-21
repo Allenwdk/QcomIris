@@ -91,6 +91,8 @@ typedef NTSTATUS (*PDRIVER_NOTIFICATION_CALLBACK_ROUTINE)(PVOID NotificationStru
 #define IRIS_EVENT_CAT_DEVICE_INTERFACE_CHANGE 2U
 #define IRIS_PNPNOTIFY_INCLUDE_EXISTING        0x00000001U
 #define IRIS_WORK_QUEUE_DELAYED                1U
+#define IRIS_ARB_RETRY_MIN_MS                  100U
+#define IRIS_ARB_RETRY_MAX_MS                  2000U
 DLLIMPORT NTSTATUS     NTAPI IoRegisterPlugPlayNotification(
     ULONG EventCategory, ULONG EventCategoryFlags, PVOID EventCategoryData,
     PDRIVER_OBJECT DriverObject, PDRIVER_NOTIFICATION_CALLBACK_ROUTINE CallbackRoutine,
@@ -410,6 +412,9 @@ typedef struct _IRIS_EXT {
     PIO_WORKITEM       arb_workitem;
     volatile LONG      arb_work_queued;
     volatile LONG      arb_pending;
+    BOOLEAN            arb_retry_armed;
+    uint64_t           arb_retry_due_ms;
+    uint32_t           arb_retry_delay_ms;
 
     struct qcom_iris_core      core;
     struct qcom_iris_core_ops  core_ops;
@@ -975,7 +980,11 @@ static int cb_load_firmware(void *ctx) {
     FILE_STANDARD_INFORMATION fsi;
     memset(&fsi, 0, sizeof(fsi));
     st = ZwQueryInformationFile(fw.fh, &isb, &fsi, sizeof(fsi), FileStandardInformation);
-    if (!NT_SUCCESS(st) || fsi.EndOfFile.QuadPart <= 0) { ZwClose(fw.fh); e->fw_load_rc = -5; return -5; }
+    if (!NT_SUCCESS(st) || fsi.EndOfFile.QuadPart <= 0) {
+        ZwClose(fw.fh); e->fw_load_rc = -5;
+        iris_log_status(e->log, "IRIS_FW_QUERY_FAIL: st=", (uint32_t)st);
+        return -5;
+    }
     fw.size = (uint64_t)fsi.EndOfFile.QuadPart;
 
     QcomMdtImage *img = (QcomMdtImage *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QcomMdtImage), IRIS_POOL_TAG);
@@ -1117,6 +1126,7 @@ static int cb_power_on_ctrl(void *ctx) {
     if (!sm7675_video_cc_configure(&e->cc_io, &e->cc_state, IRIS_MVS0_HZ) ||
         !sm7675_video_cc_controller_on(&e->cc_io, &e->cc_state)) {
         e->videocc_fail = e->cc_state.failed_step | (e->cc_state.failed_value << 8);
+        iris_log_status(e->log, "IRIS_POWER: ctrl_on failed=", e->videocc_fail);
         (void)iris_set_rpmh(e, FALSE);
         return -5;
     }
@@ -1127,6 +1137,7 @@ static int cb_power_on_hw(void *ctx) {
     IRIS_EXT *e = (IRIS_EXT *)ctx;
     if (sm7675_video_cc_hardware_on(&e->cc_io, &e->cc_state)) return 0;
     e->videocc_fail = e->cc_state.failed_step | (e->cc_state.failed_value << 8);
+    iris_log_status(e->log, "IRIS_POWER: hw_on failed=", e->videocc_fail);
     return -5;
 }
 static int cb_set_hwmode(void *ctx) {
@@ -1465,15 +1476,22 @@ static VOID IrisPmWorker(PVOID Ctx) {
             (void)KeWaitForSingleObject(&e->pm_evt, Executive, KernelMode, FALSE, NULL);
             continue;
         }
-        /* Consume interface arrivals only in S0. Activation runs elsewhere
-         * because this thread must service its PowerRequired callback. */
-        if (!e->hw_ready && !__atomic_load_n(&e->arb_work_queued, __ATOMIC_ACQUIRE) &&
-            __atomic_exchange_n(&e->arb_pending, 0, __ATOMIC_ACQ_REL) &&
+        uint64_t now = now_ms_host();
+        if (!e->hw_ready && e->arb_retry_armed && now >= e->arb_retry_due_ms) {
+            e->arb_retry_armed = FALSE;
+            __atomic_store_n(&e->arb_pending, 1, __ATOMIC_RELEASE);
+        }
+        /* Consume interface arrivals and ARB retry deadlines only in S0.
+         * Activation runs elsewhere because this thread must service its
+         * PowerRequired callback. */
+        if (!e->hw_ready && !e->arb_retry_armed &&
+            !__atomic_load_n(&e->arb_work_queued, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&e->arb_pending, __ATOMIC_ACQUIRE) &&
             ExAcquireRundownProtection(&e->clients)) {
+            (void)__atomic_exchange_n(&e->arb_pending, 0, __ATOMIC_ACQ_REL);
             __atomic_store_n(&e->arb_work_queued, 1, __ATOMIC_RELEASE);
             IoQueueWorkItem(e->arb_workitem, IrisArbDeferredInitWork, IRIS_WORK_QUEUE_DELAYED, e);
         }
-        uint64_t now = now_ms_host();
         if (e->recovery_armed && now >= e->recovery_due_ms) {
             e->recovery_armed = FALSE;
             if (e->pm_ref && !e->active_io && !e->power_d3 &&
@@ -1490,10 +1508,23 @@ static VOID IrisPmWorker(PVOID Ctx) {
         }
         PLARGE_INTEGER timeout = NULL;
         LARGE_INTEGER to;
-        if (e->recovery_armed || e->suspend_armed) {
-            uint64_t due = e->recovery_armed ? e->recovery_due_ms : e->suspend_due_ms;
-            if (e->suspend_armed && e->suspend_due_ms < due) due = e->suspend_due_ms;
-            to.QuadPart = -(LONGLONG)(due - now) * 10000LL;
+        uint64_t due = 0u;
+        BOOLEAN have_due = FALSE;
+        if (e->recovery_armed) {
+            due = e->recovery_due_ms;
+            have_due = TRUE;
+        }
+        if (e->suspend_armed && (!have_due || e->suspend_due_ms < due)) {
+            due = e->suspend_due_ms;
+            have_due = TRUE;
+        }
+        if (e->arb_retry_armed && (!have_due || e->arb_retry_due_ms < due)) {
+            due = e->arb_retry_due_ms;
+            have_due = TRUE;
+        }
+        if (have_due) {
+            uint64_t wait_ms = (due > now) ? (due - now) : 1u;
+            to.QuadPart = -(LONGLONG)wait_ms * 10000LL;
             timeout = &to;
         }
         iris_unlock(e);
@@ -1706,6 +1737,8 @@ static int iris_ensure_core_ready(IRIS_EXT *e) {
         klog_str(line, " state="); klog_u32(line, (uint32_t)e->core.state);
         klog_str(line, " fw="); klog_str(line, e->core.version);
         klog_str(line, " irqs="); klog_u32(line, e->irq_count);
+        klog_str(line, " fw_rc="); klog_hex32(line, (uint32_t)e->fw_load_rc);
+        klog_str(line, " vc="); klog_hex32(line, e->videocc_fail);
         iris_log_end(e->log, log_irql);
     }
     return rc;
@@ -3309,6 +3342,17 @@ fail:
     return fail_st;
 }
 
+static VOID IrisArbArmRetryLocked(IRIS_EXT *e) {
+    uint32_t delay = e->arb_retry_delay_ms ? e->arb_retry_delay_ms : IRIS_ARB_RETRY_MIN_MS;
+    if (delay < IRIS_ARB_RETRY_MIN_MS) delay = IRIS_ARB_RETRY_MIN_MS;
+    if (delay > IRIS_ARB_RETRY_MAX_MS) delay = IRIS_ARB_RETRY_MAX_MS;
+    e->arb_retry_due_ms = now_ms_host() + delay;
+    e->arb_retry_armed = TRUE;
+    e->arb_retry_delay_ms = (delay >= IRIS_ARB_RETRY_MAX_MS / 2u)
+                                ? IRIS_ARB_RETRY_MAX_MS : (delay * 2u);
+    __atomic_store_n(&e->arb_pending, 1, __ATOMIC_RELEASE);
+}
+
 static VOID IrisArbDeferredInitWork(PDEVICE_OBJECT DeviceObject, PVOID Context) {
     (void)DeviceObject;
     IRIS_EXT *e = Context;
@@ -3317,10 +3361,23 @@ static VOID IrisArbDeferredInitWork(PDEVICE_OBJECT DeviceObject, PVOID Context) 
         NTSTATUS st = UkeArbBridgeConnect(&e->arb, 0U);
         iris_log_status(e->log, "IRIS_ARB_DEFER_CONNECT: st=", (uint32_t)st);
         if (NT_SUCCESS(st) && !NT_SUCCESS(IrisCompleteHwInit(e))) iris_release_hw(e);
+        if (e->hw_ready) {
+            e->arb_retry_armed = FALSE;
+            e->arb_retry_delay_ms = 0u;
+            __atomic_store_n(&e->arb_pending, 0, __ATOMIC_RELEASE);
+        } else {
+            /* A PnP arrival is delivered once. If the arb interface exists but
+             * is not answering yet, keep a bounded-backoff retry armed until
+             * hardware init succeeds or the device stops. */
+            IrisArbArmRetryLocked(e);
+        }
         iris_unlock(e);
         iris_io_end(e);
-    } else if (iris_power_blocked(&e->power)) {
-        __atomic_store_n(&e->arb_pending, 1, __ATOMIC_RELEASE);
+    } else {
+        iris_lock(e);
+        if (!__atomic_load_n(&e->stop_req, __ATOMIC_ACQUIRE) && !e->hw_ready)
+            IrisArbArmRetryLocked(e);
+        iris_unlock(e);
     }
     __atomic_store_n(&e->arb_work_queued, 0, __ATOMIC_RELEASE);
     KeSetEvent(&e->pm_evt, IO_NO_INCREMENT, FALSE);
@@ -3344,6 +3401,9 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     e->power_d3 = FALSE;
     __atomic_store_n(&e->arb_work_queued, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&e->arb_pending, 0, __ATOMIC_RELEASE);
+    e->arb_retry_armed = FALSE;
+    e->arb_retry_due_ms = 0u;
+    e->arb_retry_delay_ms = 0u;
     e->smmu_restore_pending = FALSE;
     e->init_signalled = FALSE;
     e->rpmh_on = FALSE;
